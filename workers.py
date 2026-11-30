@@ -82,7 +82,10 @@ def parakeet_transcribe(model, wav_path: str, want_words: bool) -> tuple[str, li
     """Text, plus (start, end, word) for the speaker merge when asked.
 
     Tokens are word pieces; a new word starts with a space. Token times are
-    relative to their chunk, so the chunk start is added.
+    relative to their chunk, so the chunk start is added. A punctuation token
+    joins the word's text but not its times: fp32 puts a closing full stop at
+    the end of the chunk, after the silence that follows the speech (30.11.2026:
+    '.' at 7.3 s, the last word at 5.5 s), and the speech span would end there.
     """
     texts: list[str] = []
     words: list[tuple[float, float, str]] = []
@@ -94,6 +97,10 @@ def parakeet_transcribe(model, wav_path: str, want_words: bool) -> tuple[str, li
         current: list | None = None
         for token, rel in zip(seg.tokens, seg.timestamps):
             at = seg.start + rel
+            if not any(character.isalnum() for character in token):
+                if current:
+                    current[2] += token
+                continue
             if current is None or token.startswith(" "):
                 if current:
                     words.append(tuple(current))
