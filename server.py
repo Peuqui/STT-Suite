@@ -32,6 +32,7 @@ Access: see auth.py (loopback without a token except for the commands that chang
 from __future__ import annotations
 
 import contextlib
+import faulthandler
 import fcntl
 import gc
 import json
@@ -46,6 +47,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,20 @@ from remote import (
 from remote import health as host_health
 from remote import probe as probe_host
 from remote import transcribe as transcribe_on_host
+from workers import (
+    JobQueue,
+    diarize_worker,
+    gpu_worker,
+    load_parakeet,
+    parakeet_transcribe,
+)
+
+# A hung service (even /health silent) is diagnosed with `docker kill -s USR1 stt-suite`: every thread's Python
+# stack lands in `docker logs stt-suite`. faulthandler writes from C, so it works while a thread holds the GIL,
+# where a Python-level handler would never run. gunicorn's master forwards USR1 to its worker, whose own
+# handler (reopen the log files) goes on running: chain=True calls it after the dump, and it is installed
+# before the app is imported, so faulthandler sees it as the previous handler.
+faulthandler.register(signal.SIGUSR1, all_threads=True, chain=True)
 
 app = Flask(__name__)
 
@@ -321,88 +337,9 @@ def _transcribe_cpu(audio_path: str, language: str, return_segments: bool,
     return payload
 
 
-# ── Parakeet (onnx-asr) ──────────────────────────────────────
+# ── Parakeet on the CPU (main process) ───────────────────────
 #
-# Measured on German audiobooks (4 × 60 s): fp32 matches Whisper large-v3
-# closely and never dropped text where Whisper skipped half a paragraph;
-# CPU ≈ 5 s per audio minute (Whisper medium 12–23 s), V100 ≈ 0.25 s.
-
-_PARAKEET_REPO = "istupakov/parakeet-tdt-0.6b-v3-onnx"
-# A real directory inside the HF volume: onnxruntime refuses the fp32
-# encoder's external weight file behind the HF cache's blob symlinks.
-_PARAKEET_DIR = Path(os.environ.get("PARAKEET_DIR", "/root/.cache/huggingface/parakeet-tdt-0.6b-v3"))
-# Audio is cut at speech pauses into chunks of at most this length, so VRAM
-# does not grow with the recording. Short pieces hurt: below ~20 s the model
-# loses context (names garbled, stray English words), so pauses shorter
-# than PARAKEET_MERGE_SILENCE_MS are merged up to the chunk length.
-_PARAKEET_CHUNK_S = float(os.environ.get("PARAKEET_CHUNK_S", "60"))
-_PARAKEET_MERGE_SILENCE_MS = float(os.environ.get("PARAKEET_MERGE_SILENCE_MS", "5000"))
-# Chunks recognized at once. onnx_asr batches 8 by default: a long recording then held up to eight
-# chunks on the card while the burn-in (one chunk) measured a single one, and a 10-min file ran out
-# of VRAM on a card the placement had judged big enough (25.10.2026). One chunk at a time keeps VRAM
-# at what the burn-in measures, whatever the length.
-_PARAKEET_BATCH = int(os.environ.get("PARAKEET_BATCH", "1"))
-_parakeet_download_lock = threading.Lock()
-
-
-def _parakeet_model_dir() -> str:
-    """The model files, downloaded once into the HF volume."""
-    with _parakeet_download_lock:
-        if not (_PARAKEET_DIR / "config.json").exists():
-            from huggingface_hub import snapshot_download
-            print(f"[Parakeet] Downloading {_PARAKEET_REPO} → {_PARAKEET_DIR}", flush=True)
-            snapshot_download(_PARAKEET_REPO, local_dir=str(_PARAKEET_DIR))
-    return str(_PARAKEET_DIR)
-
-
-def _load_parakeet(quality: str, provider: str):
-    """Parakeet with VAD chunking and timestamps on one onnxruntime provider.
-
-    onnxruntime falls back to the CPU silently when CUDA cannot load (wrong
-    CUDA/cuDNN) — checked here, so a "GPU" worker never computes on the CPU.
-    """
-    import onnx_asr
-    t0 = time.time()
-    model = onnx_asr.load_model(
-        "nemo-parakeet-tdt-0.6b-v3", _parakeet_model_dir(),
-        quantization="int8" if quality == "int8" else None, providers=[provider],
-    )
-    active = model.asr._encoder.get_providers()[0]
-    if active != provider:
-        raise RuntimeError(f"Parakeet runs on {active}, not {provider}")
-    vad = onnx_asr.load_vad("silero", providers=["CPUExecutionProvider"])
-    print(f"[Parakeet] Loaded {quality} on {provider} in {time.time() - t0:.1f}s", flush=True)
-    return model.with_vad(vad, batch_size=_PARAKEET_BATCH, max_speech_duration_s=_PARAKEET_CHUNK_S,
-                          min_silence_duration_ms=_PARAKEET_MERGE_SILENCE_MS).with_timestamps()
-
-
-def _parakeet_transcribe(model, wav_path: str, want_words: bool) -> tuple[str, list]:
-    """Text, plus (start, end, word) for the speaker merge when asked.
-
-    Tokens are word pieces; a new word starts with a space. Token times are
-    relative to their chunk, so the chunk start is added.
-    """
-    texts: list[str] = []
-    words: list[tuple[float, float, str]] = []
-    for seg in model.recognize(wav_path):
-        if seg.text.strip():
-            texts.append(seg.text.strip())
-        if not want_words:
-            continue
-        current: list | None = None
-        for token, rel in zip(seg.tokens, seg.timestamps):
-            at = seg.start + rel
-            if current is None or token.startswith(" "):
-                if current:
-                    words.append(tuple(current))
-                current = [at, at, token]
-            else:
-                current[1] = at
-                current[2] += token
-        if current:
-            words.append(tuple(current))
-    return " ".join(texts), words
-
+# The model code (loading, chunking, word times) is shared with the GPU worker: workers.py.
 
 _parakeet_cpu = None
 _parakeet_cpu_quality = ""
@@ -415,11 +352,11 @@ def _transcribe_parakeet_cpu(wav_path: str, language: str, quality: str,
     global _parakeet_cpu, _parakeet_cpu_quality
     with _parakeet_cpu_lock:
         if _parakeet_cpu is None or _parakeet_cpu_quality != quality:
-            _parakeet_cpu = _load_parakeet(quality, "CPUExecutionProvider")
+            _parakeet_cpu = load_parakeet(quality, "CPUExecutionProvider")
             _parakeet_cpu_quality = quality
         model = _parakeet_cpu
     t0 = time.time()
-    text, words = _parakeet_transcribe(model, wav_path, return_segments)
+    text, words = parakeet_transcribe(model, wav_path, return_segments)
     elapsed = time.time() - t0
     print(f"[Parakeet] Transcribed (cpu, {quality}, {elapsed:.2f}s): {text[:80]}...", flush=True)
     payload = {"text": text, "time": round(elapsed, 3), "device": "cpu",
@@ -433,9 +370,18 @@ def _transcribe_parakeet_cpu(wav_path: str, language: str, quality: str,
 
 # ── GPU Worker (child process, killed after TTL) ─────────────
 
-_gpu_process: multiprocessing.Process | None = None
-_gpu_request_queue: multiprocessing.Queue | None = None
-_gpu_result_queue: multiprocessing.Queue | None = None
+# How both child processes (GPU worker, diarization worker) are started: through the forkserver, never by
+# fork. This process has ~135 threads (onnxruntime pools, gunicorn); forking a multi-threaded process can
+# deadlock on a lock another thread held at that moment (Python 3.12 warns about it, 3.14 changes its default
+# for this reason). On Aragon the service hung, /health included, while a GPU worker started next to a running
+# CPU transcription. The forkserver is a fresh interpreter started by fork+exec, so it has no threads, and
+# every child is forked from it. It imports workers.py once up front, so a start does not import again.
+_PROCESSES = multiprocessing.get_context("forkserver")
+_PROCESSES.set_forkserver_preload(["workers"])
+
+_gpu_process: BaseProcess | None = None
+_gpu_request_queue: JobQueue | None = None
+_gpu_result_queue: JobQueue | None = None
 _gpu_busy = False  # True while a transcription job is in flight
 _gpu_lock = threading.Lock()
 
@@ -468,33 +414,23 @@ def _loading_refusal() -> str | None:
         return f"the cards are held: {light.held.reason}"
     return None
 
-# Descriptor of the lock file while this process holds the lock. A worker forked inside the lock inherits a copy,
-# and flock holds the lock while any copy is open: the worker closes its copy first (_drop_inherited_placement_lock).
-_held_placement_lock: int | None = None
-
 
 @contextlib.contextmanager
 def _placement_lock():
-    """Choosing a card and loading the model onto it, one program at a time across the machine."""
-    global _held_placement_lock
+    """Choosing a card and loading the model onto it, one program at a time across the machine.
+
+    A worker started inside the lock does not keep it: flock holds the lock while any copy of the descriptor
+    is open, but the forkserver gives a child none of this process's descriptors (found 25.10.2026 with fork:
+    the TTS-Suite could not start an engine while the STT GPU worker lived).
+    """
     if not _PLACEMENT_LOCK_FILE:
         yield
         return
     with open(_PLACEMENT_LOCK_FILE, "a") as lock_file:  # closing the file (or dying) releases the lock
         fcntl.flock(lock_file, fcntl.LOCK_EX)
-        _held_placement_lock = lock_file.fileno()
-        try:
-            yield
-        finally:
-            _held_placement_lock = None
+        yield
 
 
-def _drop_inherited_placement_lock() -> None:
-    """In a worker started inside the lock: close the inherited copy of the lock's descriptor. Otherwise the
-    worker would hold the lock for its whole life (found 25.10.: the TTS-Suite could not start an engine
-    while the STT GPU worker lived)."""
-    if _held_placement_lock is not None:
-        os.close(_held_placement_lock)
 _gpu_ttl_timer: threading.Timer | None = None
 _last_gpu_request = 0.0
 _gpu_device_index: int | None = None
@@ -618,99 +554,6 @@ def _detect_gpu_compute(gpu_idx: int) -> str:
     return "int8"
 
 
-def _gpu_worker(req_queue: multiprocessing.Queue, res_queue: multiprocessing.Queue,
-                gpu_idx: int, gpu_uuid: str, model_name: str, compute: str,
-                engine: str = "whisper", quality: str = "fp32"):
-    """Child process: load model on GPU, process requests until killed."""
-    _drop_inherited_placement_lock()
-    # Pin by UUID (SSOT, same as llama-swap profiles) — immune to CUDA's
-    # enumeration order, which differs from nvidia-smi on mixed-GPU hosts.
-    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_uuid
-    print(f"[STT/GPU] Worker started on GPU {gpu_idx} ({gpu_uuid}, PID {os.getpid()})", flush=True)
-
-    t0 = time.time()
-    try:
-        if engine == "parakeet":
-            model = _load_parakeet(quality, "CUDAExecutionProvider")
-        else:
-            from faster_whisper import WhisperModel
-            print(f"[STT/GPU] Loading model '{model_name}' ({compute})...", flush=True)
-            model = WhisperModel(model_name, device="cuda", compute_type=compute, device_index=0)
-    except Exception as e:  # noqa: BLE001 — whatever the load raises, the parent must hear of it
-        print(f"[STT/GPU] Loading {engine} failed: {e}", flush=True)
-        res_queue.put({"status": "failed", "error": str(e)})
-        return
-    print(f"[STT/GPU] {engine} loaded in {time.time() - t0:.1f}s", flush=True)
-
-    # Signal parent that we're ready
-    res_queue.put({"status": "ready"})
-
-    while True:
-        try:
-            job = req_queue.get(timeout=10)
-        except queue.Empty:
-            continue  # Keep waiting
-
-        if job is None:
-            break  # Poison pill → exit
-
-        audio_path = job["audio_path"]
-        language = job["language"]
-
-        try:
-            t0 = time.time()
-            want_words = bool(job.get("return_segments"))
-            if engine == "parakeet":
-                text, words = _parakeet_transcribe(model, audio_path, want_words)
-                elapsed = time.time() - t0
-                print(f"[Parakeet/GPU] Transcribed ({quality}, {elapsed:.2f}s): {text[:80]}...", flush=True)
-                payload = {"text": text, "time": round(elapsed, 3), "device": "cuda",
-                           "engine": "parakeet", "quality": quality,
-                           "language": language, "language_probability": None}
-                if want_words:
-                    payload["segments"] = words
-                res_queue.put(payload)
-                continue
-            segments, info = model.transcribe(
-                audio_path,
-                language=language if language != "auto" else None,
-                vad_filter=job.get("vad_filter", True),
-                beam_size=job.get("beam_size", 5),
-                condition_on_previous_text=job.get("condition_on_previous_text", False),
-                initial_prompt=job.get("initial_prompt"),
-                # Word timestamps only when diarizing: a Whisper segment can
-                # span 10+ seconds and contain BOTH speakers, so segment-level
-                # assignment smears turns together. Per-word stamps let the
-                # merge cut exactly where the speaker changes.
-                word_timestamps=want_words,
-            )
-            # Materialise once — ``segments`` is a generator, a second pass
-            # would be empty. Timestamps are what the speaker merge needs.
-            seg_list: list[tuple[float, float, str]] = []
-            text_parts = []
-            for s in segments:
-                text_parts.append(s.text)
-                if want_words and s.words:
-                    seg_list.extend((w.start, w.end, w.word) for w in s.words)
-                elif want_words:
-                    seg_list.append((s.start, s.end, s.text))
-            text = " ".join(text_parts).strip()
-            elapsed = time.time() - t0
-            print(f"[STT/GPU] Transcribed ({elapsed:.2f}s): {text[:80]}...", flush=True)
-            payload = {
-                "text": text, "time": round(elapsed, 3), "device": "cuda",
-                "language": info.language,
-                "language_probability": round(info.language_probability, 3),
-            }
-            if job.get("return_segments"):
-                payload["segments"] = seg_list
-            res_queue.put(payload)
-        except Exception as e:  # noqa: BLE001 — a failed job is the caller's answer, the worker goes on
-            res_queue.put({"error": str(e)})
-
-    print(f"[STT/GPU] Worker exiting (PID {os.getpid()})", flush=True)
-
-
 def _free_per_card_mib() -> dict[int, int]:
     """Free VRAM (MiB) per card, by nvidia-smi index; empty without an NVIDIA driver."""
     try:
@@ -769,11 +612,11 @@ def _spawn_gpu_worker(selected: tuple[int, str], model_name: str, compute: str,
     _gpu_engine = engine
     _gpu_quality = quality if engine == "parakeet" else ""
 
-    _gpu_request_queue = multiprocessing.Queue()
-    _gpu_result_queue = multiprocessing.Queue()
+    _gpu_request_queue = _PROCESSES.Queue()
+    _gpu_result_queue = _PROCESSES.Queue()
 
-    _gpu_process = multiprocessing.Process(
-        target=_gpu_worker,
+    _gpu_process = _PROCESSES.Process(
+        target=gpu_worker,
         args=(_gpu_request_queue, _gpu_result_queue, gpu_idx, gpu_uuid, model_name, compute,
               engine, quality),
         daemon=True,
@@ -801,7 +644,7 @@ def _spawn_gpu_worker(selected: tuple[int, str], model_name: str, compute: str,
 _WORKER_END_TIMEOUT_S = 10
 
 
-def _end_worker(process: multiprocessing.Process, label: str) -> str:
+def _end_worker(process: BaseProcess, label: str) -> str:
     """End ``process`` and prove it: "" when it is gone, else what still runs. kill() on a process that
     already ended does nothing, so this also proves a worker that died by itself."""
     process.kill()
@@ -1130,97 +973,15 @@ def _burn_in_job(engine: str, model: str) -> None:
 # same time. They only meet at the end, on the CPU, where each Whisper
 # segment gets the speaker whose turn overlaps it most.
 
-_diarize_process: multiprocessing.Process | None = None
-_diarize_request_queue: multiprocessing.Queue | None = None
-_diarize_result_queue: multiprocessing.Queue | None = None
+_diarize_process: BaseProcess | None = None
+_diarize_request_queue: JobQueue | None = None
+_diarize_result_queue: JobQueue | None = None
 _diarize_lock = threading.Lock()
 _diarize_ttl_timer: threading.Timer | None = None
 _diarize_device_index: int | None = None
 _diarize_uuid: str = ""  # UUID of the card the diarization worker sits on
 _diarize_host_pid: int | None = None  # The worker as nvidia-smi names it (host PID): its memory is read there
 _diarize_busy = False  # True between a submitted job and its collected result
-
-
-def _diarize_worker(req_queue: multiprocessing.Queue, res_queue: multiprocessing.Queue,
-                    gpu_idx: int, gpu_uuid: str, model_name: str, hf_token: str):
-    """Child process: load the pyannote pipeline on its own GPU."""
-    _drop_inherited_placement_lock()
-    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_uuid
-    print(f"[Diarize] Worker started on GPU {gpu_idx} ({gpu_uuid}, PID {os.getpid()})", flush=True)
-
-    import wave
-
-    import numpy as np
-    import torch
-    from pyannote.audio import Pipeline
-
-    def load_wav16k(path: str):
-        """Read the pre-decoded WAV into a (channel, time) float tensor.
-
-        Deliberately bypasses pyannote's own decoder (torchcodec): that one
-        is built against a different CUDA generation than the torch we pin
-        for Volta support and fails on missing libs. Since ffmpeg already
-        produced 16 kHz mono PCM upstream, handing the samples over directly
-        is both simpler and one decode cheaper.
-        """
-        with wave.open(path, "rb") as w:
-            sample_rate = w.getframerate()
-            channels = w.getnchannels()
-            raw = w.readframes(w.getnframes())
-        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        if channels > 1:
-            data = data.reshape(-1, channels).mean(axis=1)
-        return torch.from_numpy(data.copy()).unsqueeze(0), sample_rate
-
-    t0 = time.time()
-    print(f"[Diarize] Loading pipeline '{model_name}'...", flush=True)
-    # pyannote 4.x renamed the auth parameter to ``token``. Passing None
-    # lets huggingface_hub fall back to the mounted token file.
-    pipeline = Pipeline.from_pretrained(model_name, token=hf_token or None)
-    if pipeline is None:
-        res_queue.put({"error": f"Pipeline '{model_name}' could not be loaded "
-                                "(gated model — check HF_TOKEN and licence acceptance)"})
-        return
-    pipeline.to(torch.device("cuda"))
-    print(f"[Diarize] Pipeline loaded in {time.time() - t0:.1f}s", flush=True)
-
-    res_queue.put({"status": "ready"})
-
-    while True:
-        try:
-            job = req_queue.get(timeout=10)
-        except queue.Empty:
-            continue
-        if job is None:
-            break
-
-        try:
-            t0 = time.time()
-            kwargs = {}
-            if job.get("num_speakers"):
-                kwargs["num_speakers"] = int(job["num_speakers"])
-            waveform, sample_rate = load_wav16k(job["audio_path"])
-            output = pipeline({"waveform": waveform, "sample_rate": sample_rate},
-                              **kwargs)
-            # pyannote 4 returns a DiarizeOutput. Prefer its "exclusive"
-            # variant: overlapping speech is resolved to a single speaker per
-            # instant, which is exactly what assigning whole transcript
-            # segments to one speaker needs.
-            annotation = getattr(output, "exclusive_speaker_diarization", None)
-            if annotation is None:
-                annotation = getattr(output, "speaker_diarization", output)
-            turns = [(seg.start, seg.end, spk)
-                     for seg, _, spk in annotation.itertracks(yield_label=True)]
-            speakers = sorted({t[2] for t in turns})
-            elapsed = time.time() - t0
-            print(f"[Diarize] {len(turns)} turns, {len(speakers)} speaker(s) "
-                  f"({elapsed:.1f}s)", flush=True)
-            res_queue.put({"turns": turns, "speakers": speakers,
-                           "time": round(elapsed, 3)})
-        except Exception as e:  # noqa: BLE001 — a failed job is the caller's answer, the worker goes on
-            res_queue.put({"error": str(e)})
-
-    print(f"[Diarize] Worker exiting (PID {os.getpid()})", flush=True)
 
 
 def _start_diarize_worker() -> bool:
@@ -1252,11 +1013,11 @@ def _choose_card_and_spawn_diarize_worker() -> bool:
 
     _diarize_device_index = gpu_idx
     _diarize_uuid = gpu_uuid
-    _diarize_request_queue = multiprocessing.Queue()
-    _diarize_result_queue = multiprocessing.Queue()
+    _diarize_request_queue = _PROCESSES.Queue()
+    _diarize_result_queue = _PROCESSES.Queue()
 
-    _diarize_process = multiprocessing.Process(
-        target=_diarize_worker,
+    _diarize_process = _PROCESSES.Process(
+        target=diarize_worker,
         args=(_diarize_request_queue, _diarize_result_queue, gpu_idx, gpu_uuid,
               DIARIZE_MODEL, _HF_TOKEN),
         daemon=True,
@@ -2223,7 +1984,7 @@ def _preload_cpu():
             _model_cpu, _cpu_model_name = None, ""
         with _parakeet_cpu_lock:
             if _parakeet_cpu is None or _parakeet_cpu_quality != _config["cpu_quality"]:
-                _parakeet_cpu = _load_parakeet(_config["cpu_quality"], "CPUExecutionProvider")
+                _parakeet_cpu = load_parakeet(_config["cpu_quality"], "CPUExecutionProvider")
                 _parakeet_cpu_quality = _config["cpu_quality"]
     else:
         with _parakeet_cpu_lock:

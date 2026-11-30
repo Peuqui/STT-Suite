@@ -1,0 +1,279 @@
+"""What the two child processes run: the GPU worker (Whisper or Parakeet) and the diarization worker.
+
+Kept apart from server.py because the children are started through the `forkserver` start method (server.py,
+`_PROCESSES`): the forkserver imports this module once, so it must not import server.py (Flask, the placement,
+a lot of module state) and must do nothing at import: no thread, no subprocess, no model. The engines (onnx_asr,
+faster_whisper, torch, pyannote) are imported inside the functions: a worker sets CUDA_VISIBLE_DEVICES first,
+and the CUDA libraries read it when they load.
+
+The Parakeet helpers sit here as well, because the GPU worker needs them and the service's own CPU Parakeet
+uses the very same ones.
+"""
+from __future__ import annotations
+
+import multiprocessing.queues
+import os
+import queue
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+# The queues a worker gets from the parent's start context (server.py `_PROCESSES`).
+JobQueue = multiprocessing.queues.Queue[Any]
+
+
+# ── Parakeet (onnx-asr) ──────────────────────────────────────
+#
+# Measured on German audiobooks (4 × 60 s): fp32 matches Whisper large-v3
+# closely and never dropped text where Whisper skipped half a paragraph;
+# CPU ≈ 5 s per audio minute (Whisper medium 12–23 s), V100 ≈ 0.25 s.
+
+_PARAKEET_REPO = "istupakov/parakeet-tdt-0.6b-v3-onnx"
+# A real directory inside the HF volume: onnxruntime refuses the fp32
+# encoder's external weight file behind the HF cache's blob symlinks.
+_PARAKEET_DIR = Path(os.environ.get("PARAKEET_DIR", "/root/.cache/huggingface/parakeet-tdt-0.6b-v3"))
+# Audio is cut at speech pauses into chunks of at most this length, so VRAM
+# does not grow with the recording. Short pieces hurt: below ~20 s the model
+# loses context (names garbled, stray English words), so pauses shorter
+# than PARAKEET_MERGE_SILENCE_MS are merged up to the chunk length.
+PARAKEET_CHUNK_S = float(os.environ.get("PARAKEET_CHUNK_S", "60"))
+_PARAKEET_MERGE_SILENCE_MS = float(os.environ.get("PARAKEET_MERGE_SILENCE_MS", "5000"))
+# Chunks recognized at once. onnx_asr batches 8 by default: a long recording then held up to eight
+# chunks on the card while the burn-in (one chunk) measured a single one, and a 10-min file ran out
+# of VRAM on a card the placement had judged big enough (25.10.2026). One chunk at a time keeps VRAM
+# at what the burn-in measures, whatever the length.
+_PARAKEET_BATCH = int(os.environ.get("PARAKEET_BATCH", "1"))
+_parakeet_download_lock = threading.Lock()
+
+
+def _parakeet_model_dir() -> str:
+    """The model files, downloaded once into the HF volume."""
+    with _parakeet_download_lock:
+        if not (_PARAKEET_DIR / "config.json").exists():
+            from huggingface_hub import snapshot_download
+            print(f"[Parakeet] Downloading {_PARAKEET_REPO} → {_PARAKEET_DIR}", flush=True)
+            snapshot_download(_PARAKEET_REPO, local_dir=str(_PARAKEET_DIR))
+    return str(_PARAKEET_DIR)
+
+
+def load_parakeet(quality: str, provider: str):
+    """Parakeet with VAD chunking and timestamps on one onnxruntime provider.
+
+    onnxruntime falls back to the CPU silently when CUDA cannot load (wrong
+    CUDA/cuDNN) — checked here, so a "GPU" worker never computes on the CPU.
+    """
+    import onnx_asr
+    t0 = time.time()
+    model = onnx_asr.load_model(
+        "nemo-parakeet-tdt-0.6b-v3", _parakeet_model_dir(),
+        quantization="int8" if quality == "int8" else None, providers=[provider],
+    )
+    active = model.asr._encoder.get_providers()[0]
+    if active != provider:
+        raise RuntimeError(f"Parakeet runs on {active}, not {provider}")
+    vad = onnx_asr.load_vad("silero", providers=["CPUExecutionProvider"])
+    print(f"[Parakeet] Loaded {quality} on {provider} in {time.time() - t0:.1f}s", flush=True)
+    return model.with_vad(vad, batch_size=_PARAKEET_BATCH, max_speech_duration_s=PARAKEET_CHUNK_S,
+                          min_silence_duration_ms=_PARAKEET_MERGE_SILENCE_MS).with_timestamps()
+
+
+def parakeet_transcribe(model, wav_path: str, want_words: bool) -> tuple[str, list]:
+    """Text, plus (start, end, word) for the speaker merge when asked.
+
+    Tokens are word pieces; a new word starts with a space. Token times are
+    relative to their chunk, so the chunk start is added.
+    """
+    texts: list[str] = []
+    words: list[tuple[float, float, str]] = []
+    for seg in model.recognize(wav_path):
+        if seg.text.strip():
+            texts.append(seg.text.strip())
+        if not want_words:
+            continue
+        current: list | None = None
+        for token, rel in zip(seg.tokens, seg.timestamps):
+            at = seg.start + rel
+            if current is None or token.startswith(" "):
+                if current:
+                    words.append(tuple(current))
+                current = [at, at, token]
+            else:
+                current[1] = at
+                current[2] += token
+        if current:
+            words.append(tuple(current))
+    return " ".join(texts), words
+
+
+def gpu_worker(req_queue: JobQueue, res_queue: JobQueue,
+               gpu_idx: int, gpu_uuid: str, model_name: str, compute: str,
+               engine: str = "whisper", quality: str = "fp32") -> None:
+    """Child process: load model on GPU, process requests until killed."""
+    # Pin by UUID (SSOT, same as llama-swap profiles) — immune to CUDA's
+    # enumeration order, which differs from nvidia-smi on mixed-GPU hosts.
+    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_uuid
+    print(f"[STT/GPU] Worker started on GPU {gpu_idx} ({gpu_uuid}, PID {os.getpid()})", flush=True)
+
+    t0 = time.time()
+    try:
+        if engine == "parakeet":
+            model = load_parakeet(quality, "CUDAExecutionProvider")
+        else:
+            from faster_whisper import WhisperModel
+            print(f"[STT/GPU] Loading model '{model_name}' ({compute})...", flush=True)
+            model = WhisperModel(model_name, device="cuda", compute_type=compute, device_index=0)
+    except Exception as e:  # noqa: BLE001 — whatever the load raises, the parent must hear of it
+        print(f"[STT/GPU] Loading {engine} failed: {e}", flush=True)
+        res_queue.put({"status": "failed", "error": str(e)})
+        return
+    print(f"[STT/GPU] {engine} loaded in {time.time() - t0:.1f}s", flush=True)
+
+    # Signal parent that we're ready
+    res_queue.put({"status": "ready"})
+
+    while True:
+        try:
+            job = req_queue.get(timeout=10)
+        except queue.Empty:
+            continue  # Keep waiting
+
+        if job is None:
+            break  # Poison pill → exit
+
+        audio_path = job["audio_path"]
+        language = job["language"]
+
+        try:
+            t0 = time.time()
+            want_words = bool(job.get("return_segments"))
+            if engine == "parakeet":
+                text, words = parakeet_transcribe(model, audio_path, want_words)
+                elapsed = time.time() - t0
+                print(f"[Parakeet/GPU] Transcribed ({quality}, {elapsed:.2f}s): {text[:80]}...", flush=True)
+                payload = {"text": text, "time": round(elapsed, 3), "device": "cuda",
+                           "engine": "parakeet", "quality": quality,
+                           "language": language, "language_probability": None}
+                if want_words:
+                    payload["segments"] = words
+                res_queue.put(payload)
+                continue
+            segments, info = model.transcribe(
+                audio_path,
+                language=language if language != "auto" else None,
+                vad_filter=job.get("vad_filter", True),
+                beam_size=job.get("beam_size", 5),
+                condition_on_previous_text=job.get("condition_on_previous_text", False),
+                initial_prompt=job.get("initial_prompt"),
+                # Word timestamps only when diarizing: a Whisper segment can
+                # span 10+ seconds and contain BOTH speakers, so segment-level
+                # assignment smears turns together. Per-word stamps let the
+                # merge cut exactly where the speaker changes.
+                word_timestamps=want_words,
+            )
+            # Materialise once — ``segments`` is a generator, a second pass
+            # would be empty. Timestamps are what the speaker merge needs.
+            seg_list: list[tuple[float, float, str]] = []
+            text_parts = []
+            for s in segments:
+                text_parts.append(s.text)
+                if want_words and s.words:
+                    seg_list.extend((w.start, w.end, w.word) for w in s.words)
+                elif want_words:
+                    seg_list.append((s.start, s.end, s.text))
+            text = " ".join(text_parts).strip()
+            elapsed = time.time() - t0
+            print(f"[STT/GPU] Transcribed ({elapsed:.2f}s): {text[:80]}...", flush=True)
+            payload = {
+                "text": text, "time": round(elapsed, 3), "device": "cuda",
+                "language": info.language,
+                "language_probability": round(info.language_probability, 3),
+            }
+            if job.get("return_segments"):
+                payload["segments"] = seg_list
+            res_queue.put(payload)
+        except Exception as e:  # noqa: BLE001 — a failed job is the caller's answer, the worker goes on
+            res_queue.put({"error": str(e)})
+
+    print(f"[STT/GPU] Worker exiting (PID {os.getpid()})", flush=True)
+
+
+def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
+                   gpu_idx: int, gpu_uuid: str, model_name: str, hf_token: str) -> None:
+    """Child process: load the pyannote pipeline on its own GPU."""
+    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_uuid
+    print(f"[Diarize] Worker started on GPU {gpu_idx} ({gpu_uuid}, PID {os.getpid()})", flush=True)
+
+    import wave
+
+    import numpy as np
+    import torch
+    from pyannote.audio import Pipeline
+
+    def load_wav16k(path: str):
+        """Read the pre-decoded WAV into a (channel, time) float tensor.
+
+        Deliberately bypasses pyannote's own decoder (torchcodec): that one
+        is built against a different CUDA generation than the torch we pin
+        for Volta support and fails on missing libs. Since ffmpeg already
+        produced 16 kHz mono PCM upstream, handing the samples over directly
+        is both simpler and one decode cheaper.
+        """
+        with wave.open(path, "rb") as w:
+            sample_rate = w.getframerate()
+            channels = w.getnchannels()
+            raw = w.readframes(w.getnframes())
+        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if channels > 1:
+            data = data.reshape(-1, channels).mean(axis=1)
+        return torch.from_numpy(data.copy()).unsqueeze(0), sample_rate
+
+    t0 = time.time()
+    print(f"[Diarize] Loading pipeline '{model_name}'...", flush=True)
+    # pyannote 4.x renamed the auth parameter to ``token``. Passing None
+    # lets huggingface_hub fall back to the mounted token file.
+    pipeline = Pipeline.from_pretrained(model_name, token=hf_token or None)
+    if pipeline is None:
+        res_queue.put({"error": f"Pipeline '{model_name}' could not be loaded "
+                                "(gated model — check HF_TOKEN and licence acceptance)"})
+        return
+    pipeline.to(torch.device("cuda"))
+    print(f"[Diarize] Pipeline loaded in {time.time() - t0:.1f}s", flush=True)
+
+    res_queue.put({"status": "ready"})
+
+    while True:
+        try:
+            job = req_queue.get(timeout=10)
+        except queue.Empty:
+            continue
+        if job is None:
+            break
+
+        try:
+            t0 = time.time()
+            kwargs = {}
+            if job.get("num_speakers"):
+                kwargs["num_speakers"] = int(job["num_speakers"])
+            waveform, sample_rate = load_wav16k(job["audio_path"])
+            output = pipeline({"waveform": waveform, "sample_rate": sample_rate},
+                              **kwargs)
+            # pyannote 4 returns a DiarizeOutput. Prefer its "exclusive"
+            # variant: overlapping speech is resolved to a single speaker per
+            # instant, which is exactly what assigning whole transcript
+            # segments to one speaker needs.
+            annotation = getattr(output, "exclusive_speaker_diarization", None)
+            if annotation is None:
+                annotation = getattr(output, "speaker_diarization", output)
+            turns = [(seg.start, seg.end, spk)
+                     for seg, _, spk in annotation.itertracks(yield_label=True)]
+            speakers = sorted({t[2] for t in turns})
+            elapsed = time.time() - t0
+            print(f"[Diarize] {len(turns)} turns, {len(speakers)} speaker(s) "
+                  f"({elapsed:.1f}s)", flush=True)
+            res_queue.put({"turns": turns, "speakers": speakers,
+                           "time": round(elapsed, 3)})
+        except Exception as e:  # noqa: BLE001 — a failed job is the caller's answer, the worker goes on
+            res_queue.put({"error": str(e)})
+
+    print(f"[Diarize] Worker exiting (PID {os.getpid()})", flush=True)

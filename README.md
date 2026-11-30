@@ -235,6 +235,19 @@ always mean this machine. On the web page: tab Configuration, section "Machines"
 the container, the two waits) and in the automatic list a choice of machine per entry; an entry using a machine missing above is
 marked and Save is greyed out. Tab Engines: one section per machine, all built alike ("This machine", then the names from `hosts`) with reachable or not (with the reason and the address; `GET /hosts`, refreshed with the rest), the progress of a burn-in and the model table (engine, model, state, need, source, buttons); the measurement runs on that machine. "Release" and "Release all" exist only in this machine's section; another machine's models are released by its GPU-Orc. One burn-in per machine is enough, not one per card: Parakeet fp32 measured 3720 MiB on the 3090 Ti and 3714 MiB on the Mini. Tab Test: the answer names the machine and lists the fallback. Background and plan, in German: [docs/PLAN-ANDERE-RECHNER.de.md](docs/PLAN-ANDERE-RECHNER.de.md).
 
+## Troubleshooting
+
+If the service stops answering (not even `GET /health`), ask it where its threads are:
+
+```
+docker kill -s USR1 stt-suite
+```
+
+Every thread's Python stack then lands in `docker logs stt-suite`, also when a thread holds the interpreter lock (it is written
+by `faulthandler`, from C). The service goes on running; its own handling of the signal (gunicorn reopens its log files) still runs.
+The two child processes (GPU worker, diarization worker) are started through the `forkserver` start method, never by fork:
+forking this multi-threaded process can deadlock.
+
 ## Star History
 
 ![Star History](https://raw.githubusercontent.com/Peuqui/Traffic/main/data/STT-Suite/star-history.svg)

@@ -237,6 +237,19 @@ derselben Anfrage nicht noch einmal gefragt: Seine übrigen Einträge fallen mit
 `503` bei voller Karte, behält sie). Die Sprechertrennung (`diarize=1`) macht der Rechner, der transkribiert.
 `device=cuda` und `device=cpu` meinen immer diesen Rechner. Auf der Webseite: Reiter Konfiguration, Abschnitt „Rechner“ (Name, Adresse, Token-Datei als Pfad im Container, die zwei Wartezeiten) und in der Automatik-Liste je Eintrag die Auswahl des Rechners; benutzt ein Eintrag einen Rechner, der oben fehlt, ist er markiert und Speichern ausgegraut. Reiter Engines: je Rechner ein gleich gebauter Abschnitt („Dieser Rechner“, dann die Namen aus `hosts`) mit erreichbar oder nicht (mit Grund und Adresse, `GET /hosts`, im selben Takt wie der Rest), dem Fortschritt eines Burn-ins und der Modelltabelle (Engine, Modell, Zustand, Bedarf, Quelle, Knöpfe); die Messung läuft auf dem jeweiligen Rechner. „Freigeben“ und „Alle freigeben“ gibt es nur im Abschnitt dieses Rechners; die Modelle eines anderen gibt dessen GPU-Orc frei. Ein Burn-in je Rechner genügt, nicht je Karte: Parakeet fp32 belegte gemessen 3720 MiB auf der 3090 Ti und 3714 MiB auf dem Mini. Reiter Probe: die Antwort nennt den Rechner und listet den Rückfall. Hintergrund und Plan: [docs/PLAN-ANDERE-RECHNER.de.md](docs/PLAN-ANDERE-RECHNER.de.md).
 
+## Fehlersuche
+
+Antwortet der Dienst nicht mehr (nicht einmal `GET /health`), lässt man ihn zeigen, wo seine Threads stehen:
+
+```
+docker kill -s USR1 stt-suite
+```
+
+Der Python-Stack jedes Threads steht dann in `docker logs stt-suite`, auch wenn ein Thread die Interpreter-Sperre hält (geschrieben
+von `faulthandler`, in C). Der Dienst läuft weiter; seine eigene Behandlung des Signals (gunicorn öffnet seine Log-Dateien neu)
+läuft ebenfalls noch. Die beiden Kindprozesse (GPU-Worker, Diarisierungs-Worker) starten über die Startmethode `forkserver`, nie
+per Fork: Ein Fork dieses Prozesses mit vielen Threads kann sich festfahren.
+
 ## Star History
 
 ![Star History](https://raw.githubusercontent.com/Peuqui/Traffic/main/data/STT-Suite/star-history.svg)

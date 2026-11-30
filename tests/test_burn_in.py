@@ -7,6 +7,7 @@ import wave
 import pytest
 
 import server
+import workers
 
 
 @pytest.fixture
@@ -140,7 +141,7 @@ def test_the_measurement_is_the_highest_rise_on_the_card_the_model_sits_on(monke
 def test_the_recording_is_longer_than_the_longest_piece_parakeet_works_on() -> None:
     with wave.open(str(server._BURN_IN_RECORDING)) as recording:
         assert recording.getframerate() == 16000
-        assert recording.getnframes() / recording.getframerate() > server._PARAKEET_CHUNK_S
+        assert recording.getnframes() / recording.getframerate() > workers.PARAKEET_CHUNK_S
 
 
 def test_the_headroom_is_a_setting_and_the_old_name_is_gone(client) -> None:

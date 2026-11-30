@@ -2,7 +2,6 @@
 import fcntl
 import io
 import json
-import multiprocessing
 import queue
 import subprocess
 import threading
@@ -13,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import forkserver_target
 import pytest
 
 import server
@@ -127,25 +127,19 @@ def test_the_second_program_waits_for_the_first_to_let_go_of_the_lock(
     assert entered.is_set()
 
 
-# ---- The shared placement lock and forked workers ----------------------------------------
+# ---- The shared placement lock and the forkserver workers --------------------------------
 
 
-def _like_a_worker(ready: Any, stop: Any) -> None:
-    server._drop_inherited_placement_lock()
-    ready.set()
-    stop.wait(10)
-
-
-def test_a_worker_forked_inside_the_placement_lock_does_not_keep_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Found 25.10.: the STT GPU worker kept the lock for its whole life, the TTS-Suite could not start an engine.
+def test_a_worker_started_inside_the_placement_lock_does_not_keep_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Found 25.10. with fork: the STT GPU worker kept the lock for its whole life, the TTS-Suite could not start an
+    # engine. The forkserver hands a child none of the parent's descriptors, so nothing has to be closed in the worker.
     lock = tmp_path / "placement.lock"
     monkeypatch.setattr(server, "_PLACEMENT_LOCK_FILE", str(lock))
-    fork = multiprocessing.get_context("fork")
-    ready, stop = fork.Event(), fork.Event()
+    ready, stop = server._PROCESSES.Event(), server._PROCESSES.Event()
     with server._placement_lock():
-        worker = fork.Process(target=_like_a_worker, args=(ready, stop))
+        worker = server._PROCESSES.Process(target=forkserver_target.wait_for_stop, args=(ready, stop))
         worker.start()
-        assert ready.wait(5)
+        assert ready.wait(30)
     try:
         with open(lock, "a") as other:  # another program: gets the lock while the worker still lives
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -153,20 +147,6 @@ def test_a_worker_forked_inside_the_placement_lock_does_not_keep_it(tmp_path: Pa
     finally:
         stop.set()
         worker.join(5)
-
-
-class _Dropped(Exception):
-    pass
-
-
-@pytest.mark.parametrize("worker", ["_gpu_worker", "_diarize_worker"])
-def test_both_workers_drop_the_inherited_lock_before_anything_else(worker: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    def drop() -> None:
-        raise _Dropped
-
-    monkeypatch.setattr(server, "_drop_inherited_placement_lock", drop)
-    with pytest.raises(_Dropped):
-        getattr(server, worker)(None, None, 0, "GPU-x", "model", "")
 
 
 class _GpuOrc:
