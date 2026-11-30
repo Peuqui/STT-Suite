@@ -74,6 +74,8 @@ The service listens on port **5080**, by default on `127.0.0.1` only (for other 
 container shares the machine's network (`network_mode: host`), so that the service sees the address a request comes from.
 Models are cached in the Docker volume `stt_suite_models` and survive rebuilds. The container restarts with Docker (`restart: unless-stopped`).
 
+If the container loses the GPU it reached at its start (for example after Windows resumed from hibernation: `nvidia-smi` then fails), it answers the request without a GPU (503, or the next entry of the auto list) and restarts itself, so that Docker gives the new container the GPU access again. A GPU that was not reached at the start causes no restart.
+
 ## API
 
 | Method | Path | Purpose |

@@ -15,3 +15,17 @@ os.environ["STT_PORT"] = "5080"
 (_scratch / "token").write_text("test-token\n", encoding="utf-8")
 os.environ["STT_TOKEN_FILE"] = str(_scratch / "token")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_restart(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """No test may send SIGTERM to its parent (`_stop_master`): the call is recorded instead, and the GPU counts as not seen."""
+    import server
+    restarts: list[str] = []
+    monkeypatch.setattr(server, "_restart_requested", False)
+    monkeypatch.setattr(server, "_gpu_seen_at_start", False)
+    monkeypatch.setattr(server, "_stop_master", lambda: restarts.append("stop"))
+    return restarts

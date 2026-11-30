@@ -38,7 +38,9 @@ import json
 import multiprocessing
 import os
 import queue
+import signal
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -503,6 +505,48 @@ _gpu_quality: str = ""  # Parakeet quality of the loaded worker
 _gpu_host_pid: int | None = None  # The worker as nvidia-smi names it (host PID): its memory is read there
 
 
+def _nvidia_smi(*arguments: str) -> str:
+    """stdout of nvidia-smi: the one place it is called. Exit != 0 (CalledProcessError) on a machine whose card was
+    reachable at the start means the GPU is gone (the container lost the access, e.g. after Windows resumed from
+    hibernation, which only a new container start restores): :class:`GpuLost`, and the service restarts."""
+    try:
+        return subprocess.run(["nvidia-smi", *arguments], capture_output=True, text=True, timeout=5, check=True).stdout
+    except subprocess.CalledProcessError as error:
+        if not _gpu_seen_at_start:
+            raise  # a failure that was there from the start: a restart would not help (e.g. driver/library mismatch)
+        reason = f"nvidia-smi exit {error.returncode}: {(error.stderr or '').strip()}"
+        print(f"[STT] GPU lost since the start ({reason}) — restarting the service", flush=True)
+        _request_restart()
+        raise GpuLost(f"the GPU is lost ({reason})") from error
+
+
+def _reaches_gpu() -> bool:
+    """Whether nvidia-smi lists a card now (not: no nvidia-smi in the image, or it fails)."""
+    try:
+        return bool(_nvidia_smi("-L").strip())
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+_gpu_seen_at_start = False  # set once below, after the helpers it needs
+_restart_requested = False
+
+
+def _stop_master() -> None:
+    os.kill(os.getppid(), signal.SIGTERM)
+
+
+def _request_restart() -> None:
+    """End the container so that Docker (`restart: unless-stopped`) starts it again with a working GPU access. gunicorn's
+    master is PID 1 and replaces a worker that ends on its own inside the same container, so the master gets SIGTERM:
+    running requests finish (graceful), then the container ends. Once: a second loss while stopping asks for nothing new."""
+    global _restart_requested
+    if _restart_requested:
+        return
+    _restart_requested = True
+    _stop_master()
+
+
 def _find_best_gpu(min_vram_mib: int,
                    exclude_uuid: str | None = None,
                    min_compute_cap: float = 0.0,
@@ -523,17 +567,13 @@ def _find_best_gpu(min_vram_mib: int,
     compatible with devices with SM < 7.5" the moment a model is moved to
     that card. Whisper/CTranslate2 is unaffected and still uses every GPU.
     """
-    import subprocess
     min_vram = min_vram_mib
     try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid,memory.free,memory.used,name,compute_cap",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5, check=True,
-        )
+        output = _nvidia_smi("--query-gpu=index,uuid,memory.free,memory.used,name,compute_cap",
+                             "--format=csv,noheader,nounits")
         best: tuple[int, str] | None = None
         best_free, best_used = 0, float("inf")
-        for line in result.stdout.strip().split("\n"):
+        for line in output.strip().split("\n"):
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 5:
                 idx, uuid = int(parts[0]), parts[1]
@@ -563,14 +603,9 @@ def _find_best_gpu(min_vram_mib: int,
 
 def _detect_gpu_compute(gpu_idx: int) -> str:
     """Detect best compute type for a GPU based on Compute Capability."""
-    import subprocess
     try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,compute_cap",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5, check=True,
-        )
-        for line in result.stdout.strip().split("\n"):
+        output = _nvidia_smi("--query-gpu=index,compute_cap", "--format=csv,noheader,nounits")
+        for line in output.strip().split("\n"):
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 2 and int(parts[0]) == gpu_idx:
                 cc = float(parts[1])
@@ -678,13 +713,11 @@ def _gpu_worker(req_queue: multiprocessing.Queue, res_queue: multiprocessing.Que
 
 def _free_per_card_mib() -> dict[int, int]:
     """Free VRAM (MiB) per card, by nvidia-smi index; empty without an NVIDIA driver."""
-    import subprocess
     try:
-        result = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
-                                capture_output=True, text=True, timeout=5, check=True)
+        output = _nvidia_smi("--query-gpu=index,memory.free", "--format=csv,noheader,nounits")
     except FileNotFoundError:
         return {}  # no NVIDIA driver in this container: no card has anything free
-    return {int(index): int(free) for index, free in (line.split(",") for line in result.stdout.strip().splitlines())}
+    return {int(index): int(free) for index, free in (line.split(",") for line in output.strip().splitlines())}
 
 
 def _refusal(need: int, free_mib: int) -> str:
@@ -867,6 +900,11 @@ class GpuUnavailable(CandidateUnavailable):
     """The GPU cannot take this model now: no card has room, or the worker is busy with another one."""
 
 
+class GpuLost(CandidateUnavailable):
+    """The GPU that was there at the start cannot be reached any more (nvidia-smi fails): this request gets none, and
+    the service restarts. Not a :class:`GpuUnavailable`, that one is "not now"."""
+
+
 class GpuWithdrawn(GpuUnavailable):
     """The card was taken back during the transcription (GPU-Orc before a model load): this request
     gets no GPU any more, not even with another model."""
@@ -950,8 +988,6 @@ def _decode_to_wav16k(src_path: str) -> str:
     Returns the WAV path, or the original path if conversion failed (logged
     loudly — the engines can still decode it themselves).
     """
-    import subprocess
-
     wav_path = f"{src_path}.16k.wav"
     t0 = time.time()
     try:
@@ -992,9 +1028,7 @@ _NOT_KNOWN = "[N/A]"
 
 def _used_per_card_mib() -> dict[int, int]:
     """Used VRAM (MiB) per card, by nvidia-smi index."""
-    import subprocess
-    output = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
-                            capture_output=True, text=True, timeout=5, check=True).stdout
+    output = _nvidia_smi("--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
     return {int(index): int(used) for index, used in (line.split(",") for line in output.strip().splitlines())}
 
 
@@ -1002,9 +1036,7 @@ def _card_processes(gpu_uuid: str) -> dict[int, int | None]:
     """The processes on one card: PID → used VRAM (MiB), None where nvidia-smi does not know it. nvidia-smi names
     host PIDs, also inside the container, so a worker is recognised by appearing there when it starts, not by its
     own PID."""
-    import subprocess
-    output = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"],
-                            capture_output=True, text=True, timeout=5, check=True).stdout
+    output = _nvidia_smi("--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits")
     rows = ([field.strip() for field in line.split(",")] for line in output.strip().splitlines())
     # Under WSL the driver lists the processes but never their memory: it reads "[N/A]" there.
     return {int(pid): None if used == _NOT_KNOWN else int(used) for uuid, pid, used in rows if uuid == gpu_uuid}
@@ -1586,8 +1618,12 @@ class Job:
         if not self.diarize or self.diarize_tried:
             return
         self.diarize_tried = True
-        # The worker reads the decoded PCM, so a failed conversion means no speaker labels, never a broken run.
-        self.diarize_queued = self.work_path != self.upload_path and _diarize_submit(self.work_path, self.num_speakers)
+        # The worker reads the decoded PCM, so a failed conversion means no speaker labels, never a broken run; so does
+        # a GPU lost while its card is sought (the restart is under way), also for a candidate on the CPU.
+        try:
+            self.diarize_queued = self.work_path != self.upload_path and _diarize_submit(self.work_path, self.num_speakers)
+        except GpuLost:
+            self.diarize_queued = False
         if not self.diarize_queued:
             print("[Diarize] Could not start — returning plain transcript", flush=True)
 
@@ -1658,9 +1694,9 @@ def _run_plan(plan: list[dict], job: Job) -> tuple[dict, list[dict], dict]:
             return _run_candidate(candidate, job), skipped, candidate
         except CandidateUnavailable as unavailable:
             skipped.append({"tried": _label(candidate), "reason": str(unavailable)})
-            if isinstance(unavailable, GpuWithdrawn):
-                # Another GPU model would take the card straight back from whoever freed it. The cards of
-                # other machines are not meant by that.
+            if isinstance(unavailable, (GpuWithdrawn, GpuLost)):
+                # Another GPU model would take the card straight back from whoever freed it (withdrawn), or
+                # the GPU is gone (lost). The cards of other machines are not meant by that.
                 withdrawn = [c for c in remaining if c["device"] == "cuda" and not c["host"]]
                 skipped += [{"tried": _label(c), "reason": str(unavailable)} for c in withdrawn]
                 remaining = [c for c in remaining if c not in withdrawn]
@@ -2202,6 +2238,8 @@ if EAGER_LOAD:
         _preload_cpu()
     threading.Thread(target=_eager_load, daemon=True).start()
 
+_gpu_seen_at_start = _reaches_gpu()
+print(f"[STT] GPU {'reached' if _gpu_seen_at_start else 'not reached'} by nvidia-smi at the start", flush=True)
 print(f'[STT] Server starting — cpu={_config["cpu_engine"]} {_config["cpu_model"]}/{_config["cpu_quality"]}, '
       f'gpu={_config["gpu_engine"]} {_config["gpu_model"]}/{_config["gpu_quality"]}, '
       f'eager_load={EAGER_LOAD}, gpu_ttl={_config["gpu_ttl_minutes"]}min', flush=True)

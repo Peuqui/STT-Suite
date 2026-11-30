@@ -75,6 +75,8 @@ Der Dienst hört auf Port **5080**, standardmäßig nur auf `127.0.0.1` (für an
 Der Container teilt sich das Netz mit dem Rechner (`network_mode: host`), damit der Dienst sieht, von welcher Adresse eine
 Anfrage kommt. Die Modelle liegen im Docker-Volume `stt_suite_models` und überstehen einen Neubau. Der Container startet mit Docker neu (`restart: unless-stopped`).
 
+Verliert der Container die GPU, die er beim Start erreichte (etwa nachdem Windows aus dem Ruhezustand aufgewacht ist: `nvidia-smi` schlägt dann fehl), beantwortet er die Anfrage ohne GPU (503 bzw. nächster Eintrag der Automatik-Liste) und startet sich neu, damit Docker dem neuen Container den GPU-Zugang wieder einrichtet. Eine GPU, die beim Start nicht erreichbar war, löst keinen Neustart aus.
+
 ## API
 
 | Methode | Pfad | Zweck |
