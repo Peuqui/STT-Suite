@@ -26,14 +26,10 @@ heißt `stt-suite`.)
   Konfiguration, auf der Webseite unter Konfiguration: Einträge aus Gerät, Engine und Modell, die sich verschieben,
   ausschalten, ändern und hinzufügen lassen; zuerst das eingestellte GPU-Modell, dann das eingestellte CPU-Modell). Ein Eintrag
   hat `host`, `device`, `engine`, `model` und `enabled`; `host` ist `null` (dieser Rechner) oder der Name eines Rechners aus
-  `hosts` (siehe unten). Die Anfrage nimmt der erste Eintrag, dessen Modell schon geladen ist: Ein Eintrag davor, dessen Modell
-  es nicht ist (etwa weil der GPU-Worker nach der Leerlaufzeit beendet wurde), wird für diese Aufnahme übergangen, damit niemand
-  aufs Laden wartet, und für die nächste im Hintergrund geladen (der erste von ihnen, der sich laden lässt; auf einem anderen
-  Rechner über dessen `POST /warm`). Ist kein Eintrag geladen, geht die Liste von oben durch und lädt unterwegs. Ob ein Eintrag
-  laden kann, ergibt sich aus der Tabelle des VRAM-Bedarfs und einer `nvidia-smi`-Abfrage, ohne etwas probeweise zu laden, und
-  bevor ein geladenes Modell losgelassen wird: Ein Modell, das sich nicht laden lässt, kostet nie das, das geladen ist. Die
-  Antwort nennt, womit transkribiert wurde, und listet in `fallback`, was nicht konnte und warum, auch die Einträge, die wegen
-  eines nicht geladenen Modells übergangen wurden. `device=cpu` und `device=cuda` laden und warten wie bisher.
+  `hosts` (siehe unten). Der erste Eintrag, der kann, nimmt die Anfrage. Was kann, ergibt sich aus der Tabelle des VRAM-Bedarfs und einer
+  `nvidia-smi`-Abfrage, ohne etwas probeweise zu laden, und bevor ein geladenes Modell losgelassen wird: Ein Modell, das sich nicht
+  laden lässt, kostet nie das, das geladen ist. Die Antwort nennt, womit transkribiert wurde, und listet in `fallback`, was nicht
+  konnte und warum.
 - **Eine Tabelle des VRAM-Bedarfs, die du misst.** Die mitgelieferten Werte sind Schätzungen. Die Webseite (Reiter Engines) hat
   je Modell einen Burn-in-Knopf, wie bei der TTS-Suite: Er lädt das Modell auf eine GPU, transkribiert die mitgelieferte Aufnahme
   (gut eine Minute Sprache, länger als das längste Stück, das Parakeet einzeln abarbeitet) und nimmt den höchsten Anstieg des belegten
@@ -86,16 +82,15 @@ Verliert der Container die GPU, die er beim Start erreichte (etwa nachdem Window
 | Methode | Pfad | Zweck |
 |---|---|---|
 | POST | `/transcribe` | Audiodatei transkribieren (Multipart-Formular, siehe unten) |
-| GET | `/health` | Bereitschaft: `machine` (der Name dieses Rechners, der Hostname; auch in `/status`), `status`, `model_loaded`, geladene Modelle je Gerät (`gpu_loaded` ist erst wahr, wenn der GPU-Worker bereit zum Transkribieren ist, nicht solange er noch lädt), `gpu_busy`, `gpu_ttl_remaining_seconds` (null: kein GPU-Worker oder er läuft nie ab) |
+| GET | `/health` | Bereitschaft: `machine` (der Name dieses Rechners, der Hostname; auch in `/status`), `status`, `model_loaded`, geladene Modelle je Gerät, `gpu_busy`, `gpu_ttl_remaining_seconds` (null: kein GPU-Worker oder er läuft nie ab) |
 | GET | `/status` | Ausführlicher Status und die vollständige Laufzeit-Konfiguration. `gpu_workers`: die GPU-Worker, auf denen ein Diktat laufen kann, `[{"host", "engine", "model", "busy", "ttl_remaining_seconds"}]`: zuerst der dieses Rechners (`host` = `machine`), dann je Rechner aus `hosts`, den ein eingeschalteter `cuda`-Eintrag von `auto_chain` benutzt und dessen `GET /health` einen geladenen GPU-Worker zeigt (ein Rechner, der nicht antwortet, fehlt). `gpu_loaded` und die übrigen Felder bleiben die dieses Rechners |
 | GET/POST | `/config` | Laufzeit-Konfiguration lesen oder ändern (JSON) |
 | GET | `/hosts` | Die Rechner aus `hosts` und ob ihre Suite antwortet, parallel gefragt (Grenze `host_probe_timeout_ms`): `{"hosts": [{"name", "url", "reachable", "error", "health"}]}`, `health` ist das `GET /health` der Gegenseite, `error` der Grund, wenn sie nicht antwortet |
 | GET | `/hosts/<name>/engines`, `/hosts/<name>/burn-in` | Das `GET /engines` bzw. `GET /burn-in` der Suite des Rechners `<name>` (aus `hosts`), durchgereicht; die Wartezeit ist `host_probe_timeout_ms`. Unbekannter Name: `404` `unknown_host`; Rechner nicht erreichbar: `502` `host_unreachable` mit Grund |
 | POST | `/hosts/<name>/burn-in` | Startet den Burn-in auf der Suite jenes Rechners (JSON `{"engine", "model"}`). Verändert etwas, braucht also das Token dieses Dienstes auch auf Loopback. Eine Ablehnung der Gegenseite (`409` `burn_in_running`, `409` `gpu_busy`, `400` …) kommt mit ihrem Status und Körper zurück |
 | GET | `/engines` | Jedes Modell jeder Engine: `engine`, `model`, `loaded_on` (Geräte), `needed_mib` (was eine Karte frei haben muss: Bedarf plus Aufschlag), `measured` (per Burn-in gemessen, sonst Schätzung). Wie der Katalog der TTS-Suite |
-| POST | `/warm` | Ein Modell auf diesem Rechner ohne Aufnahme laden, damit die nächste es bereit findet. JSON `{"device": "cpu" \| "cuda", "engine", "model", "quality"}`, die letzten drei wie bei `/transcribe` (weggelassen: der eingestellte Wert des Geräts). Antwortet `200` `{"loaded": {"engine", "model"}}`, wenn das Modell im Speicher ist, `503` mit Grund, wenn es jetzt nicht geladen werden kann (dieselben Regeln wie bei einer Aufnahme: kein Platz, ein großes Modell lädt, ein Burn-in), `400` bei falscher Eingabe. Die Suite eines anderen Rechners ruft es aus ihrem Gang durch die Automatik-Liste auf; dieselben Zugriffsregeln wie `/transcribe` |
 | POST | `/unload` | Die CPU-Modelle entladen (die GPU-Worker: `/gpu/release`) |
-| GET | `/gpu/holders` | Die GPU-Worker, die laufen (auch einer, der noch lädt, er hält seine Karte schon): `item`, `gpu_uuids` (die Karte, auf der er gestartet wurde), `memory_mib` (was der GPU-Worker beim Laden belegt hat), `busy` |
+| GET | `/gpu/holders` | Die GPU-Worker, die laufen: `item`, `gpu_uuids` (die Karte, auf der er gestartet wurde), `memory_mib` (was der GPU-Worker beim Laden belegt hat), `busy` |
 | POST | `/gpu/release` | JSON `{"items": ["gpu-worker", "diarize-worker"] \| "all", "force": false, "reason": "…"}`. Ein Ergebnis je Element: `released` (der Prozess ist nachweislich beendet), `not_running`, `busy` (ohne force in Ruhe gelassen), `failed`. `200`, `409` wenn eines beschäftigt ist, `500` wenn eines gescheitert ist. Mit `force` erfährt eine laufende Transkription den Grund und gilt als „GPU nicht verfügbar“: mit `device=auto` läuft sie auf der CPU weiter, mit `device=cuda` antwortet sie `503` mit dem Grund. Die gemeinsame Freigabe-Schnittstelle der Suiten, genutzt von [GPU-Orc](https://github.com/Peuqui/GPU-Orc) |
 | POST, GET | `/burn-in` | `POST` mit JSON `{"engine", "model"}` startet im Hintergrund die Messung eines Modells, `202`; `GET` zeigt den Stand (`running`, `engine`, `model`, `peak_mib`, `error`). `409` (`burn_in_running`, `gpu_busy`), solange eine läuft oder die GPU transkribiert. Wie bei der TTS-Suite |
 | GET | `/`, `/ui/` | Webseite: Engines, Konfiguration, Probe |
@@ -236,7 +231,7 @@ Rechner ein großes Modell den Grafikspeicher belegt). Die Einstellung `hosts` f
 "http://aragon:5080", "token_file": "/pfad/zum/token"}]` (die Token-Datei enthält das Token jenes Rechners, siehe
 [Sicherheit](#sicherheit)). Ein Eintrag von `auto_chain` mit `"host": "Aragon"` geht dorthin: Die Suite fragt `GET /health`
 (Grenze `host_probe_timeout_ms`), schickt die Aufnahme dann an `POST /transcribe` mit `device`, `engine` und `model` des Eintrags
-und übernimmt die Antwort (Grenze `host_timeout_s`). Vorher fragt der Gang durch die Automatik-Liste jeden Rechner, den er erreicht, einmal per `GET /health`, ob das Modell des Eintrags dort geladen ist (siehe `device=auto` oben); bei einem Rechner, der nicht antwortet, werden alle seine Einträge übergangen und keiner davon vorgeladen; ein dort nicht geladenes Modell lädt `POST /warm` im Hintergrund (Wartezeit `host_timeout_s`). Ist der Rechner aus, antwortet er nicht rechtzeitig oder mit etwas anderem
+und übernimmt die Antwort (Grenze `host_timeout_s`). Ist der Rechner aus, antwortet er nicht rechtzeitig oder mit etwas anderem
 als `200`, geht die Liste mit dem nächsten Eintrag weiter. Ein Rechner, der auf `GET /health` gar nicht antwortet, wird in
 derselben Anfrage nicht noch einmal gefragt: Seine übrigen Einträge fallen mit weg (einer, der antwortet, aber ablehnt, etwa mit
 `503` bei voller Karte, behält sie). Die Sprechertrennung (`diarize=1`) macht der Rechner, der transkribiert.

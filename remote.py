@@ -129,14 +129,6 @@ def probe(host: Host, timeout_s: float) -> None:
     health(host, timeout_s)
 
 
-def warm(host: Host, fields: dict[str, str], timeout_s: float) -> dict:
-    """``POST /warm`` on the other suite: it loads the model the fields name (device, engine and model or
-    quality, as for /transcribe) and answers when it is in memory, so `timeout_s` is the wait for the load.
-    Anything but a 200 with JSON is a :class:`RemoteUnavailable`; its refusal (503) says why the model
-    cannot be loaded now."""
-    return _object(host, request_json(host, "POST", "/warm", timeout_s, fields)[1])
-
-
 def _multipart(boundary: str, fields: dict[str, str], file_name: str, content: bytes) -> bytes:
     parts = [
         f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()

@@ -26,14 +26,10 @@ service, errors as JSON, and a README in German and in English. (The Docker cont
   configuration, on the web page under Configuration: entries of device, engine and model that can be
   moved, switched off, changed and added; at first the configured GPU model and then the configured CPU
   model). An entry has `host`, `device`, `engine`, `model` and `enabled`; `host` is `null` (this machine) or the name of a
-  machine in `hosts` (see below). The first entry whose model is already loaded takes the request: an entry in front of it whose
-  model is not (say the GPU worker ended after its idle time) is passed over for this recording, so that nobody waits
-  for the load, and is loaded in the background for the next one (the first of those that loads; on another machine
-  through its `POST /warm`). If no entry is loaded, the list is walked from the top and loads as it goes. Whether an
-  entry can load is decided from the table of VRAM needs and one `nvidia-smi` query, without loading anything on trial, and
-  before a model in memory is let go: a model that cannot be loaded never costs the one that is. The answer names what
-  transcribed and lists in `fallback` what could not and why, the entries passed over for a model that is not loaded
-  included. `device=cpu` and `device=cuda` always load and wait as before.
+  machine in `hosts` (see below). The first entry that can takes the request. Which one can is decided from the table of VRAM needs
+  and one `nvidia-smi` query, without loading anything on trial, and before a model in memory is let go: a
+  model that cannot be loaded never costs the one that is. The answer names what transcribed and lists in
+  `fallback` what could not and why.
 - **A table of VRAM needs you measure.** The shipped values are estimates. The web page (tab Engines) has a burn-in
   button per model, like the TTS-Suite's: it loads the model onto a GPU, transcribes the recording that comes with the
   service (a good minute of speech, longer than the longest piece Parakeet works on) and takes the highest rise of the
@@ -85,16 +81,15 @@ If the container loses the GPU it reached at its start (for example after Window
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/transcribe` | Transcribe an audio file (multipart form, see below) |
-| GET | `/health` | Readiness: `machine` (this machine's name, the hostname; also in `/status`), `status`, `model_loaded`, loaded models per device (`gpu_loaded` is true only once the GPU worker is ready to transcribe, not while it still loads), `gpu_busy`, `gpu_ttl_remaining_seconds` (null: no GPU worker or it never expires) |
+| GET | `/health` | Readiness: `machine` (this machine's name, the hostname; also in `/status`), `status`, `model_loaded`, loaded models per device, `gpu_busy`, `gpu_ttl_remaining_seconds` (null: no GPU worker or it never expires) |
 | GET | `/status` | Detailed status and the full runtime configuration. `gpu_workers`: the GPU workers a dictation can run on, `[{"host", "engine", "model", "busy", "ttl_remaining_seconds"}]`: this machine's first (`host` = `machine`), then each machine of `hosts` that an enabled `cuda` entry of `auto_chain` uses and whose `GET /health` shows a loaded GPU worker (a machine that does not answer is missing). `gpu_loaded` and the other fields stay this machine's own |
 | GET/POST | `/config` | Read or change the runtime configuration (JSON) |
 | GET | `/hosts` | The machines of `hosts` and whether their suite answers, asked in parallel (limit `host_probe_timeout_ms`): `{"hosts": [{"name", "url", "reachable", "error", "health"}]}`, `health` is the other side's `GET /health`, `error` the reason when it does not answer |
 | GET | `/hosts/<name>/engines`, `/hosts/<name>/burn-in` | The other suite's `GET /engines` and `GET /burn-in` for the machine `<name>` (from `hosts`), passed through; the wait is `host_probe_timeout_ms`. Unknown name: `404` `unknown_host`; machine not reachable: `502` `host_unreachable` with the reason |
 | POST | `/hosts/<name>/burn-in` | Starts the burn-in on that machine's suite (JSON `{"engine", "model"}`). It changes something, so it needs this service's token also on loopback. A refusal of the other side (`409` `burn_in_running`, `409` `gpu_busy`, `400` …) comes back with its status and body |
 | GET | `/engines` | Every model of every engine: `engine`, `model`, `loaded_on` (devices), `needed_mib` (what a card must have free: need plus margin), `measured` (by a burn-in, else an estimate). Like the TTS-Suite's catalog |
-| POST | `/warm` | Load a model on this machine without a recording, so that the next one finds it ready. JSON `{"device": "cpu" \| "cuda", "engine", "model", "quality"}`, the last three as for `/transcribe` (left out: the configured value of the device). Answers `200` `{"loaded": {"engine", "model"}}` when the model is in memory, `503` with the reason when it cannot be loaded now (the same rules as for a recording: no room, a big model loading, a burn-in), `400` for bad input. The suite of another machine calls it from its walk of the auto list; same access rules as `/transcribe` |
 | POST | `/unload` | Unload the CPU models (the GPU workers: `/gpu/release`) |
-| GET | `/gpu/holders` | The GPU workers that run (one that is still loading too, it already holds its card): `item`, `gpu_uuids` (the card it was started on), `memory_mib` (what the GPU worker took when loading), `busy` |
+| GET | `/gpu/holders` | The GPU workers that run: `item`, `gpu_uuids` (the card it was started on), `memory_mib` (what the GPU worker took when loading), `busy` |
 | POST | `/gpu/release` | JSON `{"items": ["gpu-worker", "diarize-worker"] \| "all", "force": false, "reason": "…"}`. One result per item: `released` (the process is proven ended), `not_running`, `busy` (left alone without force), `failed`. `200`, `409` when one is busy, `500` when one failed. With `force` a running transcription is told the reason and counts as "GPU unavailable": with `device=auto` it goes on on the CPU, with `device=cuda` it answers `503` with the reason. The common release API of the suites, used by [GPU-Orc](https://github.com/Peuqui/GPU-Orc) |
 | POST, GET | `/burn-in` | `POST` with JSON `{"engine", "model"}` starts the measurement of one model in the background, `202`; `GET` shows how it stands (`running`, `engine`, `model`, `peak_mib`, `error`). `409` (`burn_in_running`, `gpu_busy`) while one runs or the GPU is transcribing. Like the TTS-Suite's |
 | GET | `/`, `/ui/` | Web page: engines, configuration, test |
@@ -233,7 +228,7 @@ this machine's graphics memory). The setting `hosts` lists them: `[{"name": "Ara
 "token_file": "/path/to/token"}]` (the token file holds that machine's token; see [Security](#security)). An entry of
 `auto_chain` with `"host": "Aragon"` goes there: the suite asks `GET /health` (limit `host_probe_timeout_ms`), then sends the
 recording to `POST /transcribe` with the entry's `device`, `engine` and `model`, and takes the answer over (limit
-`host_timeout_s`). Before that, the walk of the auto list asks every machine it reaches for `GET /health` once to see whether the entry's model is loaded there (see `device=auto` above); a machine that does not answer has all its entries passed over and none of them warmed, and a model that is not loaded there is loaded by `POST /warm` in the background (wait `host_timeout_s`). If the machine is off, does not answer in time or answers with anything but `200`, the list goes on with
+`host_timeout_s`). If the machine is off, does not answer in time or answers with anything but `200`, the list goes on with
 the next entry. A machine that does not answer `GET /health` at all is not asked again within the same request: its other
 entries are passed over too (one that answers but refuses, such as a `503` for a full card, keeps them). Speaker labels (`diarize=1`) are made by the machine that transcribes. `device=cuda` and `device=cpu`
 always mean this machine. On the web page: tab Configuration, section "Machines" (name, address, token file as a path inside
