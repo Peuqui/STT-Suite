@@ -433,3 +433,26 @@ def test_a_machine_without_a_loaded_gpu_worker_is_missing(workers: tuple[Peer, A
     state, client, _ = workers
     state.body = _gpu_health(gpu_loaded=False)
     assert client.get("/status").json["gpu_workers"] == []
+
+
+def test_status_tells_the_remaining_idle_time_as_health_does(workers: tuple[Peer, Any, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    # One rule for both: a job in flight holds the whole idle time, no worker means null.
+    _, client, server = workers
+    server._config["gpu_ttl_minutes"] = 10
+    monkeypatch.setattr(server, "_last_gpu_request", time.time() - 10_000)
+    assert client.get("/status").json["gpu_ttl_remaining_seconds"] is None
+    monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_ready", True)
+    monkeypatch.setattr(server, "_gpu_busy", True)
+    assert client.get("/status").json["gpu_ttl_remaining_seconds"] == client.get("/health").json["gpu_ttl_remaining_seconds"] == 600
+
+
+def test_health_names_each_device_with_the_engine_of_its_model(workers: tuple[Peer, Any, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    _, client, server = workers
+    server._config.update(cpu_engine="whisper", cpu_model="tiny", gpu_engine="parakeet", gpu_model="medium", gpu_quality="int8")
+    monkeypatch.setattr(server, "_model_cpu", None)
+    monkeypatch.setattr(server, "_parakeet_cpu", object())  # a request asked for Parakeet on the CPU
+    monkeypatch.setattr(server, "_parakeet_cpu_quality", "fp32")
+    health = client.get("/health").json
+    assert (health["cpu_engine"], health["cpu_model"]) == ("parakeet", "parakeet-fp32")
+    assert (health["gpu_engine"], health["gpu_model"]) == ("parakeet", "parakeet-int8")  # nothing loaded: the configured one

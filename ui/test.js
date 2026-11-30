@@ -32,7 +32,7 @@ export function testView({ show, fail }) {
     clearTimeout(statusTimer)
     const status = await service.status()
     gpuLoaded = status.gpu_loaded
-    if (gpuLoaded && status.gpu_ttl_remaining_seconds !== undefined) {
+    if (gpuLoaded && status.gpu_ttl_remaining_seconds !== null) {
       statusTimer = setTimeout(() => refreshStatus().then(render).catch(fail), (status.gpu_ttl_remaining_seconds + 2) * 1000)
     }
   }

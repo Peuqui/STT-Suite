@@ -97,7 +97,7 @@ export function catalogView({ show, fail }) {
   // What the worker on the card is doing; only for the row it holds.
   function gpuDetails() {
     const left = status.gpu_ttl_remaining_seconds
-    const ttl = status.gpu_ttl_minutes === 0 ? t('ttlOff') : left === undefined ? '' : t('ttlLeft', { time: duration(left) })
+    const ttl = status.gpu_ttl_minutes === 0 ? t('ttlOff') : left === null ? '' : t('ttlLeft', { time: duration(left) })
     return [t('cardOf', { index: status.gpu_device_index, pid: status.gpu_worker_pid }), ttl].filter(Boolean).join(' · ')
   }
 

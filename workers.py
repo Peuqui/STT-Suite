@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import multiprocessing.queues
 import os
-import queue
 import threading
 import time
 from pathlib import Path
@@ -79,13 +78,15 @@ def load_parakeet(quality: str, provider: str):
 
 
 def parakeet_transcribe(model, wav_path: str, want_words: bool) -> tuple[str, list]:
-    """Text, plus (start, end, word) for the speaker merge when asked.
+    """Text, plus (start, end, word) for the speaker merge and the speech span when asked.
 
     Tokens are word pieces; a new word starts with a space. Token times are
     relative to their chunk, so the chunk start is added. A punctuation token
-    joins the word's text but not its times: fp32 puts a closing full stop at
+    joins a word's text but not its times: fp32 puts a closing full stop at
     the end of the chunk, after the silence that follows the speech (30.11.2026:
     '.' at 7.3 s, the last word at 5.5 s), and the speech span would end there.
+    Punctuation after a word boundary (an opening quote " „") belongs to the
+    word that follows it, whose first piece then has no space of its own.
     """
     texts: list[str] = []
     words: list[tuple[float, float, str]] = []
@@ -95,27 +96,77 @@ def parakeet_transcribe(model, wav_path: str, want_words: bool) -> tuple[str, li
         if not want_words:
             continue
         current: list | None = None
+        opening = ""  # punctuation after a word boundary, waiting for the word it opens
         for token, rel in zip(seg.tokens, seg.timestamps):
             at = seg.start + rel
             if not any(character.isalnum() for character in token):
-                if current:
+                if current is None or opening or token.startswith(" "):
+                    opening += token
+                else:
                     current[2] += token
                 continue
-            if current is None or token.startswith(" "):
+            if current is None or opening or token.startswith(" "):
                 if current:
                     words.append(tuple(current))
-                current = [at, at, token]
+                current = [at, at, opening + token]
+                opening = ""
             else:
                 current[1] = at
                 current[2] += token
         if current:
+            current[2] += opening  # closing punctuation with a space of its own, at the end of the chunk
             words.append(tuple(current))
     return " ".join(texts), words
 
 
+def run_parakeet(model, wav_path: str, language: str, quality: str, want_words: bool, device: str) -> dict:
+    """One recording through Parakeet, as the answer of /transcribe has it; the same for the CPU and the GPU worker."""
+    t0 = time.time()
+    text, words = parakeet_transcribe(model, wav_path, want_words)
+    elapsed = time.time() - t0
+    print(f"[Parakeet] Transcribed ({device}, {quality}, {elapsed:.2f}s): {text[:80]}...", flush=True)
+    payload = {"text": text, "time": round(elapsed, 3), "device": device, "engine": "parakeet", "quality": quality,
+               # Parakeet detects the language itself and reports none.
+               "language": language, "language_probability": None}
+    if want_words:
+        payload["segments"] = words
+    return payload
+
+
+def run_whisper(model, audio_path: str, language: str, settings: dict[str, Any], want_words: bool, device: str) -> dict:
+    """One recording through faster-whisper, as the answer of /transcribe has it; the same for the CPU and the GPU
+    worker. `settings` are the decoding settings of the service (server.py `_whisper_settings`)."""
+    t0 = time.time()
+    segments, info = model.transcribe(
+        audio_path,
+        language=language if language != "auto" else None,
+        # Word timestamps only when asked (speaker labels, speech span): a Whisper segment can span 10+ seconds and
+        # contain BOTH speakers, so segment-level assignment smears turns together. Per-word stamps let the merge cut
+        # exactly where the speaker changes.
+        word_timestamps=want_words,
+        **settings,
+    )
+    # Materialise once: ``segments`` is a generator, a second pass would be empty.
+    pieces: list[tuple[float, float, str]] = []
+    text_parts = []
+    for segment in segments:
+        text_parts.append(segment.text)
+        if want_words and segment.words:
+            pieces.extend((word.start, word.end, word.word) for word in segment.words)
+        elif want_words:
+            pieces.append((segment.start, segment.end, segment.text))
+    text = " ".join(text_parts).strip()
+    elapsed = time.time() - t0
+    print(f"[STT] Transcribed ({device}, {elapsed:.2f}s): {text[:80]}...", flush=True)
+    payload = {"text": text, "time": round(elapsed, 3), "device": device, "language": info.language,
+               "language_probability": round(info.language_probability, 3)}
+    if want_words:
+        payload["segments"] = pieces
+    return payload
+
+
 def gpu_worker(req_queue: JobQueue, res_queue: JobQueue,
-               gpu_idx: int, gpu_uuid: str, model_name: str, compute: str,
-               engine: str = "whisper", quality: str = "fp32") -> None:
+               gpu_idx: int, gpu_uuid: str, model_name: str, compute: str, engine: str, quality: str) -> None:
     """Child process: load model on GPU, process requests until killed."""
     # Pin by UUID (SSOT, same as llama-swap profiles) — immune to CUDA's
     # enumeration order, which differs from nvidia-smi on mixed-GPU hosts.
@@ -139,70 +190,18 @@ def gpu_worker(req_queue: JobQueue, res_queue: JobQueue,
     # Signal parent that we're ready
     res_queue.put({"status": "ready"})
 
+    # Until the service kills it (idle time, a swap, a release): it ends a worker with SIGKILL, never by a message.
     while True:
+        job = req_queue.get()
         try:
-            job = req_queue.get(timeout=10)
-        except queue.Empty:
-            continue  # Keep waiting
-
-        if job is None:
-            break  # Poison pill → exit
-
-        audio_path = job["audio_path"]
-        language = job["language"]
-
-        try:
-            t0 = time.time()
-            want_words = bool(job.get("return_segments"))
             if engine == "parakeet":
-                text, words = parakeet_transcribe(model, audio_path, want_words)
-                elapsed = time.time() - t0
-                print(f"[Parakeet/GPU] Transcribed ({quality}, {elapsed:.2f}s): {text[:80]}...", flush=True)
-                payload = {"text": text, "time": round(elapsed, 3), "device": "cuda",
-                           "engine": "parakeet", "quality": quality,
-                           "language": language, "language_probability": None}
-                if want_words:
-                    payload["segments"] = words
-                res_queue.put(payload)
-                continue
-            segments, info = model.transcribe(
-                audio_path,
-                language=language if language != "auto" else None,
-                vad_filter=job.get("vad_filter", True),
-                beam_size=job.get("beam_size", 5),
-                condition_on_previous_text=job.get("condition_on_previous_text", False),
-                initial_prompt=job.get("initial_prompt"),
-                # Word timestamps only when diarizing: a Whisper segment can
-                # span 10+ seconds and contain BOTH speakers, so segment-level
-                # assignment smears turns together. Per-word stamps let the
-                # merge cut exactly where the speaker changes.
-                word_timestamps=want_words,
-            )
-            # Materialise once — ``segments`` is a generator, a second pass
-            # would be empty. Timestamps are what the speaker merge needs.
-            seg_list: list[tuple[float, float, str]] = []
-            text_parts = []
-            for s in segments:
-                text_parts.append(s.text)
-                if want_words and s.words:
-                    seg_list.extend((w.start, w.end, w.word) for w in s.words)
-                elif want_words:
-                    seg_list.append((s.start, s.end, s.text))
-            text = " ".join(text_parts).strip()
-            elapsed = time.time() - t0
-            print(f"[STT/GPU] Transcribed ({elapsed:.2f}s): {text[:80]}...", flush=True)
-            payload = {
-                "text": text, "time": round(elapsed, 3), "device": "cuda",
-                "language": info.language,
-                "language_probability": round(info.language_probability, 3),
-            }
-            if job.get("return_segments"):
-                payload["segments"] = seg_list
-            res_queue.put(payload)
+                result = run_parakeet(model, job["audio_path"], job["language"], quality, job["return_segments"], "cuda")
+            else:
+                result = run_whisper(model, job["audio_path"], job["language"], job["whisper"], job["return_segments"],
+                                     "cuda")
         except Exception as e:  # noqa: BLE001 — a failed job is the caller's answer, the worker goes on
-            res_queue.put({"error": str(e)})
-
-    print(f"[STT/GPU] Worker exiting (PID {os.getpid()})", flush=True)
+            result = {"error": str(e)}
+        res_queue.put(result)
 
 
 def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
@@ -237,26 +236,24 @@ def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
 
     t0 = time.time()
     print(f"[Diarize] Loading pipeline '{model_name}'...", flush=True)
-    # pyannote 4.x renamed the auth parameter to ``token``. Passing None
-    # lets huggingface_hub fall back to the mounted token file.
-    pipeline = Pipeline.from_pretrained(model_name, token=hf_token or None)
-    if pipeline is None:
-        res_queue.put({"error": f"Pipeline '{model_name}' could not be loaded "
-                                "(gated model — check HF_TOKEN and licence acceptance)"})
+    try:
+        # pyannote 4.x renamed the auth parameter to ``token``. Passing None
+        # lets huggingface_hub fall back to the mounted token file.
+        pipeline = Pipeline.from_pretrained(model_name, token=hf_token or None)
+        if pipeline is None:
+            raise RuntimeError(f"Pipeline '{model_name}' could not be loaded "
+                               "(gated model — check HF_TOKEN and licence acceptance)")
+        pipeline.to(torch.device("cuda"))
+    except Exception as e:  # noqa: BLE001 — whatever the load raises, the parent must hear of it (as the GPU worker)
+        print(f"[Diarize] Loading failed: {e}", flush=True)
+        res_queue.put({"status": "failed", "error": str(e)})
         return
-    pipeline.to(torch.device("cuda"))
     print(f"[Diarize] Pipeline loaded in {time.time() - t0:.1f}s", flush=True)
 
     res_queue.put({"status": "ready"})
 
-    while True:
-        try:
-            job = req_queue.get(timeout=10)
-        except queue.Empty:
-            continue
-        if job is None:
-            break
-
+    while True:  # until the service kills it, as the GPU worker
+        job = req_queue.get()
         try:
             t0 = time.time()
             kwargs = {}
@@ -265,15 +262,11 @@ def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
             waveform, sample_rate = load_wav16k(job["audio_path"])
             output = pipeline({"waveform": waveform, "sample_rate": sample_rate},
                               **kwargs)
-            # pyannote 4 returns a DiarizeOutput. Prefer its "exclusive"
-            # variant: overlapping speech is resolved to a single speaker per
-            # instant, which is exactly what assigning whole transcript
-            # segments to one speaker needs.
-            annotation = getattr(output, "exclusive_speaker_diarization", None)
-            if annotation is None:
-                annotation = getattr(output, "speaker_diarization", output)
+            # pyannote 4 returns a DiarizeOutput. Its "exclusive" variant
+            # resolves overlapping speech to a single speaker per instant,
+            # which is exactly what assigning transcript words to one speaker needs.
             turns = [(seg.start, seg.end, spk)
-                     for seg, _, spk in annotation.itertracks(yield_label=True)]
+                     for seg, _, spk in output.exclusive_speaker_diarization.itertracks(yield_label=True)]
             speakers = sorted({t[2] for t in turns})
             elapsed = time.time() - t0
             print(f"[Diarize] {len(turns)} turns, {len(speakers)} speaker(s) "
@@ -282,5 +275,3 @@ def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
                            "time": round(elapsed, 3)})
         except Exception as e:  # noqa: BLE001 — a failed job is the caller's answer, the worker goes on
             res_queue.put({"error": str(e)})
-
-    print(f"[Diarize] Worker exiting (PID {os.getpid()})", flush=True)

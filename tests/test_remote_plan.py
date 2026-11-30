@@ -897,3 +897,44 @@ def test_segments_are_requested_for_the_speech_span_alone(client: Any, calls: Ca
     post(client, [entry(None, "cpu")])
     post(client, [entry(None, "cpu")], speech_span="1")
     assert asked == [False, True]
+
+
+# ---- the background load starts once this recording is transcribed ------------------------------
+
+
+def test_the_background_load_starts_after_the_recording_is_transcribed(
+    client: Any, calls: Calls, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Started before, it could take the place of the very model the recording goes to (two GPU entries of one machine,
+    # large-v3 and then medium): the recording then waited for two loads, and a diarization for the placement lock.
+    loaded_on_gpu(monkeypatch, "whisper", "medium")
+    order: list[str] = []
+
+    def transcribe_gpu(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        order.append("transcribed")
+        return {"text": "x", "time": 0.1}
+
+    monkeypatch.setattr(server, "_transcribe_gpu", transcribe_gpu)
+
+    class Thread:
+        def __init__(self, target: Any, args: tuple[Any, ...], daemon: bool, name: str) -> None:
+            self.args = args
+
+        def start(self) -> None:
+            order.append(f"warm {[server._label(candidate) for candidate in self.args[0]]}")
+
+    monkeypatch.setattr(server.threading, "Thread", Thread)
+    answer = post(client, [entry(None, "cuda", "whisper", "large-v3"), entry(None, "cuda", "whisper", "medium")])
+    assert answer.status_code == 200
+    assert order == ["transcribed", "warm ['cuda whisper large-v3']"]
+
+
+def test_the_background_load_also_starts_when_nothing_could_transcribe(
+    client: Any, calls: Calls, warmed: list[list[str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded_on_gpu(monkeypatch, "whisper", "medium")
+    monkeypatch.setattr(server, "_transcribe_gpu", lambda *a, **k: (_ for _ in ()).throw(server.GpuWithdrawn("taken back")))
+    answer = post(client, [entry(None, "cuda", "whisper", "large-v3"), entry(None, "cuda", "whisper", "medium")])
+    warm_threads_done()
+    assert answer.status_code == 503
+    assert warmed == [["cuda whisper large-v3"]]

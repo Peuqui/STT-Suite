@@ -110,3 +110,22 @@ def test_without_a_gpu_seen_at_the_start_nothing_restarts(
 def test_nvidia_smi_is_called_in_one_place_only() -> None:
     source = Path(server.__file__).read_text(encoding="utf-8")
     assert len(re.findall(r'\["nvidia-smi"', source)) == 1
+
+
+# f) nvidia-smi fails from the start (a container started while the GPU access was blocked)
+def test_a_gpu_failing_since_the_start_is_unavailable_not_an_error(
+        monkeypatch: pytest.MonkeyPatch, client: Any, restarts: list[str]) -> None:
+    _smi(monkeypatch, 255)
+    monkeypatch.setattr(server, "_burn_in", {"running": False})
+    monkeypatch.setattr(server, "_loading_refusal", lambda: None)
+    monkeypatch.setattr(server, "_gpu_process", None)
+    monkeypatch.setattr(server, "_decode_to_wav16k", lambda path: path)
+    monkeypatch.setattr(server, "_transcribe_cpu", lambda *args, **kwargs: {"text": "cpu", "time": 0.1, "segments": []})
+    cuda = _transcribe(client, "cuda")
+    assert cuda.status_code == 503 and "nvidia-smi" in cuda.get_json()["detail"]
+    chain = [{"host": None, "device": "cuda", "engine": "whisper", "model": "small", "enabled": True},
+             {"host": None, "device": "cpu", "engine": "whisper", "model": "small", "enabled": True}]
+    monkeypatch.setattr(server, "_plan", lambda *args, **kwargs: [{**entry, "quality": "fp32"} for entry in chain])
+    auto = _transcribe(client, "auto")
+    assert auto.status_code == 200 and auto.get_json()["device"] == "cpu"
+    assert restarts == []

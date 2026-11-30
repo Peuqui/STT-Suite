@@ -147,3 +147,19 @@ def test_sigusr1_writes_the_stacks_of_all_threads_and_the_services_own_handler_s
         service.kill()
     assert "most recent call first" in err
     assert "handler ran" in out
+
+
+def test_a_diarization_worker_whose_pipeline_cannot_load_says_so_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Without the message the service waited out the whole start limit (300 s) before the transcription began.
+    class Pipeline:
+        @staticmethod
+        def from_pretrained(name: str, token: str | None) -> None:
+            raise OSError("no connection to the Hub")
+
+    fakes = {"numpy": object(), "torch": object(), "pyannote": object(),
+             "pyannote.audio": type("audio", (), {"Pipeline": Pipeline})}
+    for name, module in fakes.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    results: queue.Queue[Any] = queue.Queue()
+    workers.diarize_worker(queue.Queue(), results, 1, "GPU-1", "pyannote/x", "")  # type: ignore[arg-type]
+    assert results.get_nowait() == {"status": "failed", "error": "no connection to the Hub"}

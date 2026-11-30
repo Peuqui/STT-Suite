@@ -75,7 +75,8 @@ from workers import (
     diarize_worker,
     gpu_worker,
     load_parakeet,
-    parakeet_transcribe,
+    run_parakeet,
+    run_whisper,
 )
 
 # A hung service (even /health silent) is diagnosed with `docker kill -s USR1 stt-suite`: every thread's Python
@@ -301,45 +302,19 @@ def _ensure_cpu_model(model_name: str) -> Any:
     return _model_cpu
 
 
+def _whisper_settings(language: str) -> dict[str, Any]:
+    """How Whisper decodes a recording, the same on the CPU and in the GPU worker (workers.run_whisper)."""
+    return {"vad_filter": _config["vad_filter"], "beam_size": _config["beam_size"],
+            "condition_on_previous_text": _config["condition_on_previous_text"],
+            "initial_prompt": _resolve_initial_prompt(language)}
+
+
 def _transcribe_cpu(audio_path: str, language: str, return_segments: bool,
                     model_name: str) -> dict:
     """Transcribe using the Whisper CPU model of this size (main process)."""
     with _cpu_lock:
         model = _ensure_cpu_model(model_name)
-
-    t0 = time.time()
-    segments, info = model.transcribe(
-        audio_path,
-        language=language if language != "auto" else None,
-        vad_filter=_config["vad_filter"],
-        beam_size=_config["beam_size"],
-        condition_on_previous_text=_config["condition_on_previous_text"],
-        initial_prompt=_resolve_initial_prompt(language),
-        # See the GPU worker: per-word stamps only when diarizing, so the
-        # speaker merge can cut mid-segment where the speaker changes.
-        word_timestamps=return_segments,
-    )
-    # Materialise once — ``segments`` is a generator; the timestamps are what
-    # the speaker merge needs.
-    seg_list: list[tuple[float, float, str]] = []
-    text_parts = []
-    for s in segments:
-        text_parts.append(s.text)
-        if return_segments and s.words:
-            seg_list.extend((w.start, w.end, w.word) for w in s.words)
-        elif return_segments:
-            seg_list.append((s.start, s.end, s.text))
-    text = " ".join(text_parts).strip()
-    elapsed = time.time() - t0
-    print(f"[STT] Transcribed (cpu, {elapsed:.2f}s): {text[:80]}...", flush=True)
-    payload = {
-        "text": text, "time": round(elapsed, 3), "device": "cpu",
-        "language": info.language,
-        "language_probability": round(info.language_probability, 3),
-    }
-    if return_segments:
-        payload["segments"] = seg_list
-    return payload
+    return run_whisper(model, audio_path, language, _whisper_settings(language), return_segments, "cpu")
 
 
 # ── Parakeet on the CPU (main process) ───────────────────────
@@ -365,18 +340,7 @@ def _ensure_parakeet_cpu(quality: str) -> Any:
 def _transcribe_parakeet_cpu(wav_path: str, language: str, quality: str,
                              return_segments: bool = False) -> dict:
     """Parakeet on the CPU."""
-    model = _ensure_parakeet_cpu(quality)
-    t0 = time.time()
-    text, words = parakeet_transcribe(model, wav_path, return_segments)
-    elapsed = time.time() - t0
-    print(f"[Parakeet] Transcribed (cpu, {quality}, {elapsed:.2f}s): {text[:80]}...", flush=True)
-    payload = {"text": text, "time": round(elapsed, 3), "device": "cpu",
-               "engine": "parakeet", "quality": quality,
-               # Parakeet detects the language itself and reports none.
-               "language": language, "language_probability": None}
-    if return_segments:
-        payload["segments"] = words
-    return payload
+    return run_parakeet(_ensure_parakeet_cpu(quality), wav_path, language, quality, return_segments, "cpu")
 
 
 # ── GPU Worker (child process, killed after TTL) ─────────────
@@ -569,11 +533,14 @@ def _detect_gpu_compute(gpu_idx: int) -> str:
 
 
 def _free_per_card_mib() -> dict[int, int]:
-    """Free VRAM (MiB) per card, by nvidia-smi index; empty without an NVIDIA driver."""
+    """Free VRAM (MiB) per card, by nvidia-smi index; empty without an NVIDIA driver. :class:`GpuUnavailable` when
+    nvidia-smi fails (on a machine whose GPU was not reachable at the start, else it is :class:`GpuLost`)."""
     try:
         output = _nvidia_smi("--query-gpu=index,memory.free", "--format=csv,noheader,nounits")
     except FileNotFoundError:
         return {}  # no NVIDIA driver in this container: no card has anything free
+    except (subprocess.SubprocessError, OSError) as error:
+        raise GpuUnavailable(f"nvidia-smi failed: {error}") from error
     return {int(index): int(free) for index, free in (line.split(",") for line in output.strip().splitlines())}
 
 
@@ -594,7 +561,7 @@ def _start_gpu_worker(engine: str, model: str, quality: str, check_fit: bool = T
         selected = _find_best_gpu(min_vram_mib=need, tag="Parakeet" if engine == "parakeet" else "Whisper")
         if selected is None:
             return _refusal(need, max(_free_per_card_mib().values(), default=0))
-        name = f"parakeet-{quality}" if engine == "parakeet" else model
+        name = _model_name(engine, model, quality)
         compute = "" if engine == "parakeet" else _detect_gpu_compute(selected[0])
         if not _spawn_gpu_worker(selected, name, compute, engine, quality):
             return f"the worker for {name} did not start"
@@ -711,23 +678,37 @@ def _kill_gpu_worker(withdrawn: str = "") -> str:
     return ""
 
 
-def _reset_gpu_ttl():
-    """Reset the GPU auto-kill timer."""
-    global _gpu_ttl_timer, _last_gpu_request
-    _last_gpu_request = time.time()
-    ttl = _config["gpu_ttl_minutes"]
-    if ttl <= 0:
-        return
+def _arm_gpu_ttl(seconds: float) -> None:
+    """Start the idle timer anew (the one before it is cancelled)."""
+    global _gpu_ttl_timer
     if _gpu_ttl_timer is not None:
         _gpu_ttl_timer.cancel()
-    _gpu_ttl_timer = threading.Timer(ttl * 60, _kill_gpu_worker)
+    _gpu_ttl_timer = threading.Timer(seconds, _end_idle_gpu_worker)
     _gpu_ttl_timer.daemon = True
     _gpu_ttl_timer.start()
 
 
+def _end_idle_gpu_worker() -> None:
+    """What the idle timer does when it runs out. Only the timer armed last may end the worker (one that was cancelled
+    just as it fired, or replaced by a result at the same moment, may not), and never while a job runs: the timer of the
+    last result keeps running while the next recording transcribes, and that one re-arms it with its result."""
+    with _gpu_lock:
+        if threading.current_thread() is _gpu_ttl_timer and not _gpu_busy:
+            _kill_gpu_worker()
+
+
+def _reset_gpu_ttl():
+    """Reset the GPU auto-kill timer."""
+    global _last_gpu_request
+    _last_gpu_request = time.time()
+    ttl = _config["gpu_ttl_minutes"]
+    if ttl > 0:
+        _arm_gpu_ttl(ttl * 60)
+
+
 def _gpu_ttl_remaining_s() -> float | None:
     """Seconds until the idle timer ends the GPU worker, None when no worker lives or it never expires.
-    While a job runs the timer has not started yet (it starts with the result, see _reset_gpu_ttl)."""
+    While a job runs it holds the whole idle time (the timer counts again from its result, see _reset_gpu_ttl)."""
     ttl_seconds = _config["gpu_ttl_minutes"] * 60
     if _loaded()["gpu"] is None or ttl_seconds <= 0:
         return None
@@ -747,13 +728,8 @@ def _rearm_gpu_ttl():
     ttl = _config["gpu_ttl_minutes"]
     if ttl <= 0 or _gpu_busy or not _gpu_worker_alive():
         return
-    remaining = ttl * 60 - (time.time() - _last_gpu_request)
-    if remaining <= 0:
-        _kill_gpu_worker()
-        return
-    _gpu_ttl_timer = threading.Timer(remaining, _kill_gpu_worker)
-    _gpu_ttl_timer.daemon = True
-    _gpu_ttl_timer.start()
+    # Through the timer also when the time is up already: it ends the worker under the lock and leaves a job alone.
+    _arm_gpu_ttl(max(0.0, ttl * 60 - (time.time() - _last_gpu_request)))
 
 
 class GpuUnavailable(CandidateUnavailable):
@@ -832,15 +808,8 @@ def _transcribe_gpu(audio_path: str, language: str, return_segments: bool,
         _gpu_busy = True
         results = _gpu_result_queue
         assert _gpu_request_queue is not None and results is not None  # the worker is alive here
-        _gpu_request_queue.put({
-            "audio_path": audio_path,
-            "language": language,
-            "vad_filter": _config["vad_filter"],
-            "beam_size": _config["beam_size"],
-            "condition_on_previous_text": _config["condition_on_previous_text"],
-            "initial_prompt": _resolve_initial_prompt(language),
-            "return_segments": return_segments,
-        })
+        _gpu_request_queue.put({"audio_path": audio_path, "language": language,
+                                "whisper": _whisper_settings(language), "return_segments": return_segments})
 
     # Wait for result (outside lock so CPU requests aren't blocked)
     try:
@@ -852,6 +821,9 @@ def _transcribe_gpu(audio_path: str, language: str, return_segments: bool,
         _reset_gpu_ttl()
         return result
     except queue.Empty:
+        # The worker would still put this result in the queue, and the next recording would take it as its own.
+        with _gpu_lock:
+            _kill_gpu_worker(f"no result within {_GPU_RESULT_TIMEOUT_S} s")
         return {"error": f"GPU worker timeout ({_GPU_RESULT_TIMEOUT_S}s)"}
     finally:
         _gpu_busy = False
@@ -1113,9 +1085,16 @@ def _reset_diarize_ttl():
         return
     if _diarize_ttl_timer is not None:
         _diarize_ttl_timer.cancel()
-    _diarize_ttl_timer = threading.Timer(_DIARIZE_TTL_MINUTES * 60, _kill_diarize_worker)
+    _diarize_ttl_timer = threading.Timer(_DIARIZE_TTL_MINUTES * 60, _end_idle_diarize_worker)
     _diarize_ttl_timer.daemon = True
     _diarize_ttl_timer.start()
+
+
+def _end_idle_diarize_worker() -> None:
+    """What the idle timer does when it runs out: as for the GPU worker (_end_idle_gpu_worker)."""
+    with _diarize_lock:
+        if threading.current_thread() is _diarize_ttl_timer and not _diarize_busy:
+            _kill_diarize_worker()
 
 
 def _diarize_submit(audio_path: str, num_speakers: int = 0) -> bool:
@@ -1144,6 +1123,9 @@ def _diarize_collect(timeout: int) -> dict | None:
         _reset_diarize_ttl()
         return result
     except queue.Empty:
+        # The worker would still put this result in the queue, and the next diarization would take it as its own.
+        with _diarize_lock:
+            _kill_diarize_worker(f"no result within {timeout} s")
         return {"error": f"Diarization timeout ({timeout}s)"}
     finally:
         _diarize_busy = False
@@ -1318,7 +1300,7 @@ def _loaded() -> dict:
     see /gpu/holders)."""
     gpu_ready = _gpu_ready and _gpu_worker_alive()
     if _parakeet_cpu is not None:
-        cpu = {"engine": "parakeet", "model": f"parakeet-{_parakeet_cpu_quality}"}
+        cpu = {"engine": "parakeet", "model": _model_name("parakeet", "", _parakeet_cpu_quality)}
     elif _model_cpu is not None:
         cpu = {"engine": "whisper", "model": _cpu_model_name}
     else:
@@ -1327,10 +1309,20 @@ def _loaded() -> dict:
     return {"cpu": cpu, "gpu": gpu}
 
 
+def _held_or_configured(loaded: dict | None, prefix: str) -> dict:
+    """What /health names for a device: the model in memory, else the configured one, both as engine and model name
+    ("parakeet-fp32", "large-v3")."""
+    if loaded is not None:
+        return loaded
+    engine = _config[f"{prefix}_engine"]
+    return {"engine": engine, "model": _model_name(engine, _config[f"{prefix}_model"], _config[f"{prefix}_quality"])}
+
+
 @app.route("/health", methods=["GET"])
 def health():
     """Health check — reports model status per device."""
     loaded = _loaded()
+    cpu, gpu = _held_or_configured(loaded["cpu"], "cpu"), _held_or_configured(loaded["gpu"], "gpu")
     if loaded["cpu"] or loaded["gpu"]:
         status, model_loaded = "ok", True
     elif EAGER_LOAD:
@@ -1343,11 +1335,11 @@ def health():
         "status": status,
         "model_loaded": model_loaded,
         "cpu_loaded": loaded["cpu"] is not None,
-        "cpu_engine": _config["cpu_engine"],
-        "cpu_model": loaded["cpu"]["model"] if loaded["cpu"] else _config["cpu_model"],
+        "cpu_engine": cpu["engine"],
+        "cpu_model": cpu["model"],
         "gpu_loaded": loaded["gpu"] is not None,
-        "gpu_engine": loaded["gpu"]["engine"] if loaded["gpu"] else _config["gpu_engine"],
-        "gpu_model": loaded["gpu"]["model"] if loaded["gpu"] else _config["gpu_model"],
+        "gpu_engine": gpu["engine"],
+        "gpu_model": gpu["model"],
         "gpu_device_index": _gpu_device_index,
         "gpu_ttl_minutes": _config["gpu_ttl_minutes"],
         "gpu_busy": _gpu_busy,
@@ -1595,7 +1587,7 @@ def _warm_candidate(candidate: dict) -> None:
 
 def _warm_for_next_recording(candidates: list[dict]) -> None:
     """Load the first of these entries that can be loaded now; the next recording then finds it ready. Runs in a
-    thread of its own, started by the plan, while the recording goes on with an entry that is ready."""
+    thread of its own, started by the plan once this recording is transcribed (_run_plan)."""
     for candidate in candidates:
         try:
             _warm_candidate(candidate)
@@ -1614,12 +1606,21 @@ def _run_plan(plan: list[dict], job: Job) -> tuple[dict, list[dict], dict]:
     """Walk the plan until one candidate transcribes. Returns its result, the entries that
     could not take it (with the reason), so an answer after a fallback says what happened, and the
     candidate that did it (its `host` tells this machine from another one).
-    Entries whose model is not loaded are left out when a later one is ready, and loaded in the background
-    meanwhile (_skip_unloaded). Raises :class:`CandidateUnavailable` when no candidate could (a single
-    candidate, or a list that does not end with the CPU)."""
+    Entries whose model is not loaded are left out when a later one is ready (_skip_unloaded), and loaded in the
+    background once this recording is transcribed: started earlier, the load could take the place of the very model
+    the recording goes to (two entries on one device of one machine), and it would hold the placement lock a local
+    diarization needs to start. Raises :class:`CandidateUnavailable` when no candidate could (a single candidate, or a
+    list that does not end with the CPU)."""
     plan, skipped, cold = _skip_unloaded(plan)
-    if cold:
-        threading.Thread(target=_warm_for_next_recording, args=(cold,), daemon=True, name="warm").start()
+    try:
+        return _first_that_transcribes(plan, job, skipped)
+    finally:
+        if cold:
+            threading.Thread(target=_warm_for_next_recording, args=(cold,), daemon=True, name="warm").start()
+
+
+def _first_that_transcribes(plan: list[dict], job: Job, skipped: list[dict]) -> tuple[dict, list[dict], dict]:
+    """The walk of `_run_plan` over the entries that are left: `skipped` gets what could not take the recording."""
     remaining = list(plan)
     while remaining:
         candidate = remaining.pop(0)
@@ -1821,24 +1822,15 @@ def transcribe():
 
         result["host"] = done_by["host"] or MACHINE
         if done_by["host"]:
-            # The other machine's answer carries its own speaker labels; the local diarization, started
-            # before the plan came to it, is of no use.
+            # The other machine's answer carries its own speaker labels and speech span; the local diarization,
+            # started before the plan came to it, is of no use.
             if job.diarize_queued:
                 _diarize_collect(timeout=10)
-        elif job.speech_span:
-            result["speech_start"], result["speech_end"] = _speech_span(result["segments"])
-        if not done_by["host"] and job.diarize_queued:
-            dia = _diarize_collect(timeout=_GPU_RESULT_TIMEOUT_S)
-            segments = result.pop("segments", None)
-            if dia and "turns" in dia and segments:
-                merged = _smooth_speakers(_merge_speakers(segments, dia["turns"]))
-                result["text_speakers"] = _format_speaker_text(merged)
-                result["speakers"] = dia["speakers"]
-                result["diarize_time"] = dia["time"]
-            else:
-                # Diarization failed — the plain transcript is still valid,
-                # so report the reason instead of failing the whole request.
-                result["diarize_error"] = (dia or {}).get("error", "no diarization result")
+        else:
+            if job.speech_span:
+                result["speech_start"], result["speech_end"] = _speech_span(result["segments"])
+            if job.diarize_queued:
+                _add_speakers(result)
         result.pop("segments", None)
         if skipped:
             result["fallback"] = skipped
@@ -1848,6 +1840,20 @@ def transcribe():
         Path(tmp_path).unlink(missing_ok=True)
         if work_path != tmp_path:
             Path(work_path).unlink(missing_ok=True)
+
+
+def _add_speakers(result: dict) -> None:
+    """The speaker labels of the local diarization, laid over the word times of this machine's transcript; when the
+    diarization failed, the reason instead (the plain transcript is still valid, so the request does not fail)."""
+    dia = _diarize_collect(timeout=_GPU_RESULT_TIMEOUT_S)
+    segments = result.get("segments")
+    if dia and "turns" in dia and segments:
+        merged = _smooth_speakers(_merge_speakers(segments, dia["turns"]))
+        result["text_speakers"] = _format_speaker_text(merged)
+        result["speakers"] = dia["speakers"]
+        result["diarize_time"] = dia["time"]
+    else:
+        result["diarize_error"] = (dia or {}).get("error", "no diarization result")
 
 
 def _gpu_worker_entry(host: str, engine: str, model: str, busy: bool, ttl_remaining_seconds: float | None) -> dict:
@@ -1900,6 +1906,7 @@ def status():
         "gpu_loaded_engine": loaded["gpu"]["engine"] if gpu_ready else None,
         "gpu_loaded_model": loaded["gpu"]["model"] if gpu_ready else None,
         "gpu_busy": _gpu_busy,
+        "gpu_ttl_remaining_seconds": _gpu_ttl_remaining_s(),
         # The GPU workers a dictation can run on (this machine's first, host == machine), so that a program
         # shows its GPU sign also when the card is on another machine; gpu_loaded etc. stay this machine's own.
         "gpu_workers": _gpu_workers(loaded),
@@ -1919,11 +1926,7 @@ def status():
     }
 
     if _last_gpu_request > 0:
-        idle = time.time() - _last_gpu_request
-        result["gpu_idle_seconds"] = round(idle, 0)
-        if _config["gpu_ttl_minutes"] > 0:
-            result["gpu_ttl_remaining_seconds"] = round(
-                max(0, _config["gpu_ttl_minutes"] * 60 - idle), 0)
+        result["gpu_idle_seconds"] = round(time.time() - _last_gpu_request, 0)
 
     return jsonify(result)
 
@@ -2194,10 +2197,7 @@ def _preload_cpu():
     if _config["cpu_engine"] == "parakeet":
         with _cpu_lock:
             _model_cpu, _cpu_model_name = None, ""
-        with _parakeet_cpu_lock:
-            if _parakeet_cpu is None or _parakeet_cpu_quality != _config["cpu_quality"]:
-                _parakeet_cpu = load_parakeet(_config["cpu_quality"], "CPUExecutionProvider")
-                _parakeet_cpu_quality = _config["cpu_quality"]
+        _ensure_parakeet_cpu(_config["cpu_quality"])
     else:
         with _parakeet_cpu_lock:
             _parakeet_cpu, _parakeet_cpu_quality = None, ""
