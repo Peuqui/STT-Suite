@@ -832,6 +832,17 @@ def _reset_gpu_ttl():
     _gpu_ttl_timer.start()
 
 
+def _gpu_ttl_remaining_s() -> float | None:
+    """Seconds until the idle timer ends the GPU worker, None when no worker lives or it never expires.
+    While a job runs the timer has not started yet (it starts with the result, see _reset_gpu_ttl)."""
+    ttl_seconds = _config["gpu_ttl_minutes"] * 60
+    if _loaded()["gpu"] is None or ttl_seconds <= 0:
+        return None
+    if _gpu_busy:
+        return ttl_seconds
+    return max(0, round(ttl_seconds - (time.time() - _last_gpu_request)))
+
+
 def _rearm_gpu_ttl():
     """Apply a changed gpu_ttl_minutes to the running timer at once, counted from the
     last GPU request (idle time already beyond the new TTL releases the GPU now). A job
@@ -1502,10 +1513,12 @@ def health():
         "cpu_engine": _config["cpu_engine"],
         "cpu_model": loaded["cpu"]["model"] if loaded["cpu"] else _config["cpu_model"],
         "gpu_loaded": loaded["gpu"] is not None,
-        "gpu_engine": _config["gpu_engine"],
+        "gpu_engine": loaded["gpu"]["engine"] if loaded["gpu"] else _config["gpu_engine"],
         "gpu_model": loaded["gpu"]["model"] if loaded["gpu"] else _config["gpu_model"],
         "gpu_device_index": _gpu_device_index,
         "gpu_ttl_minutes": _config["gpu_ttl_minutes"],
+        "gpu_busy": _gpu_busy,
+        "gpu_ttl_remaining_seconds": _gpu_ttl_remaining_s(),
     })
 
 
@@ -1829,6 +1842,38 @@ def transcribe():
             Path(work_path).unlink(missing_ok=True)
 
 
+def _gpu_worker_entry(host: str, engine: str, model: str, busy: bool, ttl_remaining_seconds: float | None) -> dict:
+    return {"host": host, "engine": engine, "model": model, "busy": busy, "ttl_remaining_seconds": ttl_remaining_seconds}
+
+
+def _other_gpu_worker(host: dict) -> dict | None:
+    """The GPU worker of another machine as `/status` lists it, None when it is off or has no worker loaded."""
+    try:
+        answer = host_health(Host(**host), _config["host_probe_timeout_ms"] / 1000)
+    except RemoteUnavailable:
+        return None
+    if not answer["gpu_loaded"]:
+        return None
+    return _gpu_worker_entry(host["name"], answer["gpu_engine"], answer["gpu_model"],
+                             answer["gpu_busy"], answer["gpu_ttl_remaining_seconds"])
+
+
+def _gpu_workers(loaded: dict) -> list[dict]:
+    """The GPU workers a dictation can run on now: this machine's, then those of the machines whose GPU
+    an enabled auto-list entry uses. They are asked in parallel with `GET /health` (never `/status`: two
+    machines listing each other would ask in a circle)."""
+    workers = []
+    if loaded["gpu"] is not None:
+        workers.append(_gpu_worker_entry(MACHINE, loaded["gpu"]["engine"], loaded["gpu"]["model"],
+                                         _gpu_busy, _gpu_ttl_remaining_s()))
+    gpu_hosts = {entry["host"] for entry in _config["auto_chain"] if entry["enabled"] and entry["device"] == "cuda"}
+    hosts = [host for host in _config["hosts"] if host["name"] in gpu_hosts]
+    if hosts:
+        with ThreadPoolExecutor(max_workers=len(hosts)) as pool:
+            workers += [worker for worker in pool.map(_other_gpu_worker, hosts) if worker is not None]
+    return workers
+
+
 @app.route("/status", methods=["GET"])
 def status():
     """Detailed status including memory usage and full config."""
@@ -1846,6 +1891,9 @@ def status():
         "gpu_loaded_engine": loaded["gpu"]["engine"] if gpu_alive else None,
         "gpu_loaded_model": loaded["gpu"]["model"] if gpu_alive else None,
         "gpu_busy": _gpu_busy,
+        # The GPU workers a dictation can run on (this machine's first, host == machine), so that a program
+        # shows its GPU sign also when the card is on another machine; gpu_loaded etc. stay this machine's own.
+        "gpu_workers": _gpu_workers(loaded),
         "gpu_device_index": _gpu_device_index,
         "gpu_worker_pid": _gpu_process.pid if gpu_alive else None,
         # Which card holds what, by UUID (indices differ between machines and containers), and what the

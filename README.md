@@ -79,8 +79,8 @@ Models are cached in the Docker volume `stt_suite_models` and survive rebuilds. 
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/transcribe` | Transcribe an audio file (multipart form, see below) |
-| GET | `/health` | Readiness: `machine` (this machine's name, the hostname; also in `/status`), `status`, `model_loaded`, loaded models per device |
-| GET | `/status` | Detailed status and the full runtime configuration |
+| GET | `/health` | Readiness: `machine` (this machine's name, the hostname; also in `/status`), `status`, `model_loaded`, loaded models per device, `gpu_busy`, `gpu_ttl_remaining_seconds` (null: no GPU worker or it never expires) |
+| GET | `/status` | Detailed status and the full runtime configuration. `gpu_workers`: the GPU workers a dictation can run on, `[{"host", "engine", "model", "busy", "ttl_remaining_seconds"}]`: this machine's first (`host` = `machine`), then each machine of `hosts` that an enabled `cuda` entry of `auto_chain` uses and whose `GET /health` shows a loaded GPU worker (a machine that does not answer is missing). `gpu_loaded` and the other fields stay this machine's own |
 | GET/POST | `/config` | Read or change the runtime configuration (JSON) |
 | GET | `/hosts` | The machines of `hosts` and whether their suite answers, asked in parallel (limit `host_probe_timeout_ms`): `{"hosts": [{"name", "url", "reachable", "error", "health"}]}`, `health` is the other side's `GET /health`, `error` the reason when it does not answer |
 | GET | `/hosts/<name>/engines`, `/hosts/<name>/burn-in` | The other suite's `GET /engines` and `GET /burn-in` for the machine `<name>` (from `hosts`), passed through; the wait is `host_probe_timeout_ms`. Unknown name: `404` `unknown_host`; machine not reachable: `502` `host_unreachable` with the reason |

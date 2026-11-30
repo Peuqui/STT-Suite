@@ -80,8 +80,8 @@ Anfrage kommt. Die Modelle liegen im Docker-Volume `stt_suite_models` und übers
 | Methode | Pfad | Zweck |
 |---|---|---|
 | POST | `/transcribe` | Audiodatei transkribieren (Multipart-Formular, siehe unten) |
-| GET | `/health` | Bereitschaft: `machine` (der Name dieses Rechners, der Hostname; auch in `/status`), `status`, `model_loaded`, geladene Modelle je Gerät |
-| GET | `/status` | Ausführlicher Status und die vollständige Laufzeit-Konfiguration |
+| GET | `/health` | Bereitschaft: `machine` (der Name dieses Rechners, der Hostname; auch in `/status`), `status`, `model_loaded`, geladene Modelle je Gerät, `gpu_busy`, `gpu_ttl_remaining_seconds` (null: kein GPU-Worker oder er läuft nie ab) |
+| GET | `/status` | Ausführlicher Status und die vollständige Laufzeit-Konfiguration. `gpu_workers`: die GPU-Worker, auf denen ein Diktat laufen kann, `[{"host", "engine", "model", "busy", "ttl_remaining_seconds"}]`: zuerst der dieses Rechners (`host` = `machine`), dann je Rechner aus `hosts`, den ein eingeschalteter `cuda`-Eintrag von `auto_chain` benutzt und dessen `GET /health` einen geladenen GPU-Worker zeigt (ein Rechner, der nicht antwortet, fehlt). `gpu_loaded` und die übrigen Felder bleiben die dieses Rechners |
 | GET/POST | `/config` | Laufzeit-Konfiguration lesen oder ändern (JSON) |
 | GET | `/hosts` | Die Rechner aus `hosts` und ob ihre Suite antwortet, parallel gefragt (Grenze `host_probe_timeout_ms`): `{"hosts": [{"name", "url", "reachable", "error", "health"}]}`, `health` ist das `GET /health` der Gegenseite, `error` der Grund, wenn sie nicht antwortet |
 | GET | `/hosts/<name>/engines`, `/hosts/<name>/burn-in` | Das `GET /engines` bzw. `GET /burn-in` der Suite des Rechners `<name>` (aus `hosts`), durchgereicht; die Wartezeit ist `host_probe_timeout_ms`. Unbekannter Name: `404` `unknown_host`; Rechner nicht erreichbar: `502` `host_unreachable` mit Grund |

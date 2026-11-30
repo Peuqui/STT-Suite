@@ -188,12 +188,12 @@ def test_the_hosts_endpoint_asks_real_machines(peer: tuple[Peer, str], tmp_path:
         {"name": "On", "url": url, "token_file": token_file},
         {"name": "Off", "url": f"http://127.0.0.1:{closed_port}", "token_file": token_file},
     ]
-    answer = server.app.test_client().get("/hosts").json["hosts"]
+    answer = server.app.test_client().get("/hosts").get_json()["hosts"]
     assert [(item["name"], item["reachable"]) for item in answer] == [("On", True), ("Off", False)]
     assert answer[0]["health"]["cpu_engine"] == "parakeet"
     assert "On" not in (answer[1]["error"] or "") and "Off unreachable" in answer[1]["error"]
     state.status, state.body = 503, json.dumps({"detail": "loading"}).encode()
-    refused = server.app.test_client().get("/hosts").json["hosts"][0]
+    refused = server.app.test_client().get("/hosts").get_json()["hosts"][0]
     assert refused["reachable"] is False and refused["error"] == "On answered 503: loading"
 
 
@@ -302,3 +302,111 @@ def test_a_machine_that_is_off_is_502_with_the_reason(through: tuple[Peer, Any])
     answer = client.get("/hosts/Off/engines")
     assert answer.status_code == 502 and answer.json["error"] == "host_unreachable"
     assert "Off unreachable" in answer.json["detail"]
+
+
+# ---- GPU workers of all machines in /status -------------------------------------------------
+
+
+def _gpu_health(**fields: Any) -> bytes:
+    return json.dumps({"gpu_loaded": True, "gpu_engine": "parakeet", "gpu_model": "parakeet-fp16", "gpu_busy": True,
+                       "gpu_ttl_remaining_seconds": 90, **fields}).encode()
+
+
+def _chain_entry(host: str | None, device: str, enabled: bool = True) -> dict[str, Any]:
+    return {"host": host, "device": device, "engine": "parakeet", "model": "x", "enabled": enabled}
+
+
+@pytest.fixture
+def workers(through: tuple[Peer, Any], monkeypatch: pytest.MonkeyPatch) -> tuple[Peer, Any, Any]:
+    """`through` with the machine Aragon on the auto list with a cuda entry and no own GPU worker."""
+    import server
+
+    state, client = through
+    state.body = _gpu_health()
+    monkeypatch.setattr(server, "_gpu_process", None)
+    monkeypatch.setattr(server, "_gpu_busy", False)
+    server._config["auto_chain"] = [_chain_entry("Aragon", "cuda"), _chain_entry(None, "cpu")]
+    return state, client, server
+
+
+class _LiveProcess:
+    pid = 1
+
+    def is_alive(self) -> bool:
+        return True
+
+
+def test_health_reports_gpu_busy_and_remaining_time(workers: tuple[Peer, Any, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    _, client, server = workers
+    monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_busy", True)
+    answer = client.get("/health").json
+    assert answer["gpu_busy"] is True and answer["gpu_ttl_remaining_seconds"] == server._config["gpu_ttl_minutes"] * 60
+
+
+def test_health_names_the_loaded_gpu_engine_not_the_configured_one(workers: tuple[Peer, Any, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    _, client, server = workers
+    server._config["gpu_engine"] = "parakeet"
+    monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_engine", "whisper")
+    assert client.get("/health").json["gpu_engine"] == "whisper"
+
+
+def test_the_remaining_time_follows_the_rule(workers: tuple[Peer, Any, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, server = workers
+    server._config["gpu_ttl_minutes"] = 10
+    assert server._gpu_ttl_remaining_s() is None  # no worker
+    monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_busy", True)
+    assert server._gpu_ttl_remaining_s() == 600  # the timer starts with the result
+    monkeypatch.setattr(server, "_gpu_busy", False)
+    monkeypatch.setattr(server, "_last_gpu_request", time.time() - 100)
+    assert server._gpu_ttl_remaining_s() == 500
+    monkeypatch.setattr(server, "_last_gpu_request", time.time() - 10_000)
+    assert server._gpu_ttl_remaining_s() == 0
+    server._config["gpu_ttl_minutes"] = 0
+    assert server._gpu_ttl_remaining_s() is None  # never expires
+
+
+def test_status_lists_the_own_worker_first_under_the_machine_name(workers: tuple[Peer, Any, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    state, client, server = workers
+    state.body = _gpu_health(gpu_loaded=False)
+    assert client.get("/status").json["gpu_workers"] == []
+    monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_engine", "whisper")
+    monkeypatch.setattr(server, "_gpu_model_name", "large-v3")
+    monkeypatch.setattr(server, "_gpu_busy", True)
+    own = client.get("/status").json["gpu_workers"]
+    assert own == [{"host": server.MACHINE, "engine": "whisper", "model": "large-v3", "busy": True,
+                    "ttl_remaining_seconds": server._config["gpu_ttl_minutes"] * 60}]
+
+
+def test_status_lists_a_gpu_worker_of_another_machine_under_its_configured_name(workers: tuple[Peer, Any, Any]) -> None:
+    state, client, _ = workers
+    assert client.get("/status").json["gpu_workers"] == [
+        {"host": "Aragon", "engine": "parakeet", "model": "parakeet-fp16", "busy": True, "ttl_remaining_seconds": 90}]
+    assert [request["path"] for request in state.requests] == ["/health"]
+
+
+@pytest.mark.parametrize("chain", [
+    [_chain_entry("Aragon", "cpu"), _chain_entry(None, "cuda")],
+    [_chain_entry("Aragon", "cuda", enabled=False), _chain_entry(None, "cpu")],
+])
+def test_a_machine_without_an_enabled_cuda_entry_is_not_asked(workers: tuple[Peer, Any, Any], chain: list[dict[str, Any]]) -> None:
+    state, client, server = workers
+    server._config["auto_chain"] = chain
+    assert client.get("/status").json["gpu_workers"] == []
+    assert state.requests == []
+
+
+def test_a_machine_that_is_off_is_missing_and_status_still_answers(workers: tuple[Peer, Any, Any]) -> None:
+    _, client, server = workers
+    server._config["auto_chain"] = [_chain_entry("Off", "cuda")]
+    answer = client.get("/status")
+    assert answer.status_code == 200 and answer.json["gpu_workers"] == []
+
+
+def test_a_machine_without_a_loaded_gpu_worker_is_missing(workers: tuple[Peer, Any, Any]) -> None:
+    state, client, _ = workers
+    state.body = _gpu_health(gpu_loaded=False)
+    assert client.get("/status").json["gpu_workers"] == []
