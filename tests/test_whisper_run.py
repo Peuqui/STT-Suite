@@ -1,4 +1,5 @@
 """One Whisper run for the CPU and the GPU worker (``workers.run_whisper``), with the service's settings."""
+import queue
 from types import SimpleNamespace
 from typing import Any
 
@@ -37,10 +38,23 @@ def test_auto_language_is_left_to_whisper_and_no_words_without_the_wish() -> Non
 
 def test_the_gpu_job_carries_the_same_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[dict[str, Any]] = []
-    results = SimpleNamespace(get=lambda timeout: {"text": "x"})
+    class Queue(queue.Queue[Any]):
+        def close(self) -> None:
+            pass
+
+    results = Queue()
+
+    class Worker(Queue):
+        """The worker's request queue: records the job and answers it at once."""
+
+        def put(self, job: Any, block: bool = True, timeout: float | None = None) -> None:
+            sent.append(job)
+            results.put({"text": "x", "job": job["job"]})
+
     monkeypatch.setattr(server, "_ensure_gpu_worker", lambda *args: None)
-    monkeypatch.setattr(server, "_gpu_request_queue", SimpleNamespace(put=sent.append))
-    monkeypatch.setattr(server, "_gpu_result_queue", results)
+    monkeypatch.setattr(server, "_gpu_jobs", server.WorkerJobs("GPU worker", Worker(), results))
     monkeypatch.setattr(server, "_reset_gpu_ttl", lambda: None)
     server._transcribe_gpu("a.wav", "en", True, "whisper", "tiny", "fp32")
-    assert sent == [{"audio_path": "a.wav", "language": "en", "whisper": server._whisper_settings("en"), "return_segments": True}]
+    results.put(None)  # stops its reader
+    assert sent == [{"audio_path": "a.wav", "language": "en", "whisper": server._whisper_settings("en"), "return_segments": True,
+                     "job": 1}]

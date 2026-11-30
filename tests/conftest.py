@@ -17,6 +17,9 @@ os.environ["STT_TOKEN_FILE"] = str(_scratch / "token")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
+import threading
+from collections.abc import Callable
+
 import pytest
 
 
@@ -29,3 +32,23 @@ def _no_restart(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(server, "_gpu_seen_at_start", False)
     monkeypatch.setattr(server, "_stop_master", lambda: restarts.append("stop"))
     return restarts
+
+
+@pytest.fixture
+def instant_timers(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Every idle timer fires at once; the returned function waits for those that were started."""
+    real_timer = threading.Timer
+    started: list[threading.Timer] = []
+
+    def timer(interval: float, function: Callable[[], None]) -> threading.Timer:
+        made = real_timer(0, function)
+        started.append(made)
+        return made
+
+    import server
+    monkeypatch.setattr(server.threading, "Timer", timer)
+
+    def fired() -> None:
+        for made in started:
+            made.join(5)
+    return fired

@@ -124,11 +124,6 @@ def health(host: Host, timeout_s: float) -> dict:
     return _object(host, request_json(host, "GET", "/health", timeout_s)[1])
 
 
-def probe(host: Host, timeout_s: float) -> None:
-    """Raises :class:`RemoteUnavailable` unless the machine answers ``GET /health`` within `timeout_s`."""
-    health(host, timeout_s)
-
-
 def warm(host: Host, fields: dict[str, str], timeout_s: float) -> dict:
     """``POST /warm`` on the other suite: it loads the model the fields name (device, engine and model or
     quality, as for /transcribe) and answers when it is in memory, so `timeout_s` is the wait for the load.
@@ -161,6 +156,6 @@ def transcribe(host: Host, file_path: str, fields: dict[str, str], timeout_s: fl
         data=_multipart(boundary, fields, path.name, path.read_bytes()),
         headers=_headers(host, f"multipart/form-data; boundary={boundary}"),
     )
-    # Plain RemoteUnavailable also when nothing answers: it was asked a moment ago (the probe), so a slow or
-    # dropped transcription is not a machine that is off, and its other entries stay.
+    # Plain RemoteUnavailable also when nothing answers: it answered GET /health for this recording (server.py
+    # _ask_host), so a slow or dropped transcription is not a machine that is off, and its other entries stay.
     return _object(host, _exchange(host, request, timeout_s, RemoteUnavailable)[1])

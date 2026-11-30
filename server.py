@@ -39,6 +39,7 @@ import contextlib
 import faulthandler
 import fcntl
 import gc
+import itertools
 import json
 import multiprocessing
 import os
@@ -50,10 +51,10 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from flask import Flask, jsonify, redirect, request, send_from_directory
 
@@ -67,11 +68,9 @@ from remote import (
     request_json,
 )
 from remote import health as host_health
-from remote import probe as probe_host
 from remote import transcribe as transcribe_on_host
 from remote import warm as warm_on_host
 from workers import (
-    JobQueue,
     diarize_worker,
     gpu_worker,
     load_parakeet,
@@ -354,10 +353,79 @@ def _transcribe_parakeet_cpu(wav_path: str, language: str, quality: str,
 _PROCESSES = multiprocessing.get_context("forkserver")
 _PROCESSES.set_forkserver_preload(["workers"])
 
+
+class JobChannel(Protocol):
+    """What WorkerJobs needs of a worker's queue (its multiprocessing queues, or a test's stand-in)."""
+
+    def put(self, item: Any, /) -> None: ...
+
+    def get(self) -> Any: ...
+
+    def close(self) -> None: ...
+
+
+class WorkerJobs:
+    """The jobs in flight on one worker process (the GPU worker or the diarization worker), and their results.
+
+    Several requests can hand the same worker a job at once (two dictations with the same model). The worker works
+    them in turn, but whichever request read the shared result queue first took the first result, also someone
+    else's. So every job gets a number, the worker sends it back with the result (workers.py), and one reader thread
+    hands each result to the request that waits for it. No lock of its own: the dict of waiting jobs is only added to
+    by the request that submits (under the worker's lock), removed from by that same request, and read by the reader;
+    each of those dict operations is atomic in CPython.
+    """
+
+    def __init__(self, label: str, requests: JobChannel, results: JobChannel) -> None:
+        self._label = label
+        self._requests = requests
+        self._results = results
+        self._numbers = itertools.count(1)
+        self._waiting: dict[int, queue.Queue[dict]] = {}
+        threading.Thread(target=self._hand_out, daemon=True, name=f"{label} results").start()
+
+    @property
+    def busy(self) -> bool:
+        """Whether a job is in flight: from its submission until its request has its result (or gave up). Counted, so
+        that the first of two jobs to finish does not make the worker look free while the second still runs."""
+        return bool(self._waiting)
+
+    def submit(self, job: dict) -> int:
+        """Hand the worker a job; its number is what `result` waits for. The caller holds the worker's lock."""
+        number = next(self._numbers)
+        self._waiting[number] = queue.Queue()
+        self._requests.put({**job, "job": number})
+        return number
+
+    def result(self, number: int, timeout: float) -> dict:
+        """The result of this job, or ``{"withdrawn": reason}`` when the worker was ended; :class:`queue.Empty` when
+        nothing comes within `timeout`. Either way the job is no longer in flight afterwards."""
+        try:
+            return self._waiting[number].get(timeout=timeout)
+        finally:
+            del self._waiting[number]
+
+    def end(self, reason: str) -> None:
+        """The worker was ended: every job still waiting gets the reason, and the reader stops."""
+        for waiting in list(self._waiting.values()):
+            waiting.put({"withdrawn": reason})
+        self._results.put(None)  # wakes the reader, which the dead worker never will
+
+    def _hand_out(self) -> None:
+        while (result := self._results.get()) is not None:
+            number = result.pop("job")
+            waiting = self._waiting.get(number)
+            if waiting is None:
+                # Its request gave up (timeout, the worker was then ended) or never existed: nobody can take it.
+                print(f"[STT] {self._label}: result of job {number}, which nobody waits for, dropped: {result}",
+                      flush=True)
+            else:
+                waiting.put(result)
+        self._requests.close()
+        self._results.close()
+
+
 _gpu_process: BaseProcess | None = None
-_gpu_request_queue: JobQueue | None = None
-_gpu_result_queue: JobQueue | None = None
-_gpu_busy = False  # True while a transcription job is in flight
+_gpu_jobs: WorkerJobs | None = None  # from the worker's ready message until it is ended
 # The worker process exists from its start on, but only after its "ready" message does it hold the model and take
 # a job. /health and the auto list's readiness walk must not call a loading worker "loaded".
 _gpu_ready = False
@@ -583,7 +651,7 @@ def _room_after_release(need: int) -> str | None:
 def _spawn_gpu_worker(selected: tuple[int, str], model_name: str, compute: str,
                       engine: str, quality: str) -> bool:
     """Start the worker process on the chosen card and wait until it is ready."""
-    global _gpu_process, _gpu_request_queue, _gpu_result_queue, _gpu_device_index, _gpu_model_name, _gpu_uuid
+    global _gpu_process, _gpu_jobs, _gpu_device_index, _gpu_model_name, _gpu_uuid
     global _gpu_engine, _gpu_quality, _gpu_host_pid, _gpu_ready
     gpu_idx, gpu_uuid = selected
     pids_before = set(_card_processes(gpu_uuid))
@@ -594,13 +662,10 @@ def _spawn_gpu_worker(selected: tuple[int, str], model_name: str, compute: str,
     _gpu_engine = engine
     _gpu_quality = quality if engine == "parakeet" else ""
 
-    _gpu_request_queue = _PROCESSES.Queue()
-    _gpu_result_queue = _PROCESSES.Queue()
-
+    requests, results = _PROCESSES.Queue(), _PROCESSES.Queue()
     _gpu_process = _PROCESSES.Process(
         target=gpu_worker,
-        args=(_gpu_request_queue, _gpu_result_queue, gpu_idx, gpu_uuid, model_name, compute,
-              engine, quality),
+        args=(requests, results, gpu_idx, gpu_uuid, model_name, compute, engine, quality),
         daemon=True,
         name=f"{engine}-gpu-{gpu_idx}",
     )
@@ -608,11 +673,12 @@ def _spawn_gpu_worker(selected: tuple[int, str], model_name: str, compute: str,
 
     # Wait for ready signal (the first Parakeet start also downloads the model)
     try:
-        msg = _gpu_result_queue.get(timeout=600 if engine == "parakeet" else 120)
+        msg = results.get(timeout=600 if engine == "parakeet" else 120)
         if msg.get("status") == "ready":
             _gpu_host_pid = _new_process(gpu_uuid, pids_before, "GPU worker")
             memory = _process_vram_mib(gpu_uuid, _gpu_host_pid)
             print(f"[STT] GPU worker ({engine}) ready on GPU {gpu_idx}, {memory} MiB", flush=True)
+            _gpu_jobs = WorkerJobs("GPU worker", requests, results)
             _gpu_ready = True
             return True
     except queue.Empty:
@@ -620,6 +686,8 @@ def _spawn_gpu_worker(selected: tuple[int, str], model_name: str, compute: str,
 
     print(f"[STT] GPU worker ({engine}) failed to start", flush=True)
     _kill_gpu_worker()
+    requests.close()
+    results.close()
     return False
 
 
@@ -646,7 +714,7 @@ def _kill_gpu_worker(withdrawn: str = "") -> str:
     transcription running on the worker is told ``withdrawn`` (or that the worker was ended): it counts as
     "GPU unavailable", so a request with ``device=auto`` goes on on the CPU.
     """
-    global _gpu_process, _gpu_request_queue, _gpu_result_queue, _gpu_device_index, _gpu_model_name, _gpu_uuid
+    global _gpu_process, _gpu_jobs, _gpu_device_index, _gpu_model_name, _gpu_uuid
     global _gpu_engine, _gpu_quality, _gpu_host_pid, _gpu_ready
 
     _gpu_ready = False
@@ -658,17 +726,10 @@ def _kill_gpu_worker(withdrawn: str = "") -> str:
         _gpu_process = None
         print("[STT] GPU worker ended — VRAM released", flush=True)
 
-    if _gpu_request_queue is not None:
-        _gpu_request_queue.close()
-        _gpu_request_queue = None
-    if _gpu_result_queue is not None:
-        if _gpu_busy:
-            # The /transcribe request waiting on this queue reads the reason from it instead of sitting
-            # out the full result timeout; that is why the queue stays open here.
-            _gpu_result_queue.put({"withdrawn": withdrawn or "the GPU worker was ended"})
-        else:
-            _gpu_result_queue.close()
-        _gpu_result_queue = None
+    if _gpu_jobs is not None:
+        # Every /transcribe request waiting on the worker reads the reason instead of sitting out the result timeout.
+        _gpu_jobs.end(withdrawn or "the GPU worker was ended")
+        _gpu_jobs = None
     _gpu_device_index = None
     _gpu_uuid = ""
     _gpu_model_name = ""
@@ -693,7 +754,7 @@ def _end_idle_gpu_worker() -> None:
     just as it fired, or replaced by a result at the same moment, may not), and never while a job runs: the timer of the
     last result keeps running while the next recording transcribes, and that one re-arms it with its result."""
     with _gpu_lock:
-        if threading.current_thread() is _gpu_ttl_timer and not _gpu_busy:
+        if threading.current_thread() is _gpu_ttl_timer and not _gpu_busy():
             _kill_gpu_worker()
 
 
@@ -712,7 +773,7 @@ def _gpu_ttl_remaining_s() -> float | None:
     ttl_seconds = _config["gpu_ttl_minutes"] * 60
     if _loaded()["gpu"] is None or ttl_seconds <= 0:
         return None
-    if _gpu_busy:
+    if _gpu_busy():
         return ttl_seconds
     return max(0, round(ttl_seconds - (time.time() - _last_gpu_request)))
 
@@ -726,7 +787,7 @@ def _rearm_gpu_ttl():
         _gpu_ttl_timer.cancel()
         _gpu_ttl_timer = None
     ttl = _config["gpu_ttl_minutes"]
-    if ttl <= 0 or _gpu_busy or not _gpu_worker_alive():
+    if ttl <= 0 or _gpu_busy() or not _gpu_worker_alive():
         return
     # Through the timer also when the time is up already: it ends the worker under the lock and leaves a job alone.
     _arm_gpu_ttl(max(0.0, ttl * 60 - (time.time() - _last_gpu_request)))
@@ -756,6 +817,11 @@ def _model_name(engine: str, model: str, quality: str) -> str:
     return f"parakeet-{quality}" if engine == "parakeet" else model
 
 
+def _gpu_busy() -> bool:
+    """Whether a transcription job is in flight on the GPU worker."""
+    return _gpu_jobs is not None and _gpu_jobs.busy
+
+
 def _gpu_worker_alive() -> bool:
     """The worker process exists (it may still be loading its model: _gpu_ready says whether it takes a job)."""
     return _gpu_process is not None and _gpu_process.is_alive()
@@ -775,7 +841,7 @@ def _ensure_gpu_worker(engine: str, model: str, quality: str, measuring: bool) -
     # The worker holds one model; another one means a swap — unless a job is still
     # running on it, then this request is refused like one without room.
     if alive and (_gpu_engine, _gpu_model_name) != (engine, wanted):
-        if _gpu_busy:
+        if _gpu_busy():
             raise GpuUnavailable(f"the GPU is busy with {_gpu_model_name}")
         if not measuring and (refusal := _room_after_release(_vram_needed_mib(engine, model, quality))):
             raise GpuUnavailable(refusal)  # decided before the loaded model is let go
@@ -800,20 +866,16 @@ def _transcribe_gpu(audio_path: str, language: str, return_segments: bool,
                     engine: str, model: str, quality: str, measuring: bool = False) -> dict:
     """Transcribe with exactly this model in the GPU child process. :class:`GpuUnavailable`
     when it cannot be loaded now; the caller decides what that means."""
-    global _gpu_busy
     with _gpu_lock:
         _ensure_gpu_worker(engine, model, quality, measuring)
+        jobs = _gpu_jobs
+        assert jobs is not None  # the worker is alive here
+        number = jobs.submit({"audio_path": audio_path, "language": language,
+                              "whisper": _whisper_settings(language), "return_segments": return_segments})
 
-        # Send job
-        _gpu_busy = True
-        results = _gpu_result_queue
-        assert _gpu_request_queue is not None and results is not None  # the worker is alive here
-        _gpu_request_queue.put({"audio_path": audio_path, "language": language,
-                                "whisper": _whisper_settings(language), "return_segments": return_segments})
-
-    # Wait for result (outside lock so CPU requests aren't blocked)
+    # Waited for outside the lock: a release (GPU-Orc) can take the card back meanwhile, the job then hears why.
     try:
-        result = results.get(timeout=_GPU_RESULT_TIMEOUT_S)
+        result = jobs.result(number, _GPU_RESULT_TIMEOUT_S)
         if "withdrawn" in result:
             # The card was taken back for something else (GPU-Orc before a model load): to the plan this
             # is "no GPU now", so device=auto goes on on the CPU and device=cuda answers 503 with the reason.
@@ -823,10 +885,9 @@ def _transcribe_gpu(audio_path: str, language: str, return_segments: bool,
     except queue.Empty:
         # The worker would still put this result in the queue, and the next recording would take it as its own.
         with _gpu_lock:
-            _kill_gpu_worker(f"no result within {_GPU_RESULT_TIMEOUT_S} s")
+            if _gpu_jobs is jobs:  # not a worker started since
+                _kill_gpu_worker(f"no result within {_GPU_RESULT_TIMEOUT_S} s")
         return {"error": f"GPU worker timeout ({_GPU_RESULT_TIMEOUT_S}s)"}
-    finally:
-        _gpu_busy = False
 
 
 def _decode_to_wav16k(src_path: str) -> str:
@@ -984,14 +1045,19 @@ def _burn_in_job(engine: str, model: str) -> None:
 # segment gets the speaker whose turn overlaps it most.
 
 _diarize_process: BaseProcess | None = None
-_diarize_request_queue: JobQueue | None = None
-_diarize_result_queue: JobQueue | None = None
+_diarize_jobs: WorkerJobs | None = None  # from the worker's ready message until it is ended
 _diarize_lock = threading.Lock()
 _diarize_ttl_timer: threading.Timer | None = None
 _diarize_device_index: int | None = None
 _diarize_uuid: str = ""  # UUID of the card the diarization worker sits on
 _diarize_host_pid: int | None = None  # The worker as nvidia-smi names it (host PID): its memory is read there
-_diarize_busy = False  # True between a submitted job and its collected result
+# A submitted diarization: the worker's jobs it went to and its number there (see _diarize_collect).
+DiarizeTicket = tuple[WorkerJobs, int]
+
+
+def _diarize_busy() -> bool:
+    """Whether a diarization job is in flight (submitted and its result not yet collected)."""
+    return _diarize_jobs is not None and _diarize_jobs.busy
 
 
 def _start_diarize_worker() -> bool:
@@ -1004,8 +1070,7 @@ def _start_diarize_worker() -> bool:
 
 def _choose_card_and_spawn_diarize_worker() -> bool:
     """Start the diarization child process, avoiding Whisper's GPU."""
-    global _diarize_process, _diarize_request_queue, _diarize_result_queue, _diarize_device_index, _diarize_uuid
-    global _diarize_host_pid
+    global _diarize_process, _diarize_jobs, _diarize_device_index, _diarize_uuid, _diarize_host_pid
 
     selected = _find_best_gpu(min_vram_mib=_DIARIZE_MIN_VRAM_MIB,
                               exclude_uuid=_gpu_uuid or None,
@@ -1023,38 +1088,37 @@ def _choose_card_and_spawn_diarize_worker() -> bool:
 
     _diarize_device_index = gpu_idx
     _diarize_uuid = gpu_uuid
-    _diarize_request_queue = _PROCESSES.Queue()
-    _diarize_result_queue = _PROCESSES.Queue()
-
+    requests, results = _PROCESSES.Queue(), _PROCESSES.Queue()
     _diarize_process = _PROCESSES.Process(
         target=diarize_worker,
-        args=(_diarize_request_queue, _diarize_result_queue, gpu_idx, gpu_uuid,
-              DIARIZE_MODEL, _HF_TOKEN),
+        args=(requests, results, gpu_idx, gpu_uuid, DIARIZE_MODEL, _HF_TOKEN),
         daemon=True,
         name=f"diarize-gpu-{gpu_idx}",
     )
     _diarize_process.start()
 
     try:
-        msg = _diarize_result_queue.get(timeout=300)  # first run downloads models
+        msg = results.get(timeout=300)  # first run downloads models
         if msg.get("status") == "ready":
             _diarize_host_pid = _new_process(gpu_uuid, pids_before, "diarization worker")
             memory = _process_vram_mib(gpu_uuid, _diarize_host_pid)
             print(f"[Diarize] Worker ready on GPU {gpu_idx}, {memory} MiB", flush=True)
+            _diarize_jobs = WorkerJobs("diarization worker", requests, results)
             return True
         print(f"[Diarize] Worker failed: {msg.get('error')}", flush=True)
     except queue.Empty:
         print("[Diarize] Worker failed to start (timeout)", flush=True)
 
     _kill_diarize_worker()
+    requests.close()
+    results.close()
     return False
 
 
 def _kill_diarize_worker(withdrawn: str = "") -> str:
     """End the diarization process to release its VRAM; returns what still runs ("" when proven gone).
-    A job in flight gets ``withdrawn`` as its error, so the transcript comes without speakers."""
-    global _diarize_process, _diarize_request_queue, _diarize_result_queue, _diarize_device_index, _diarize_uuid
-    global _diarize_host_pid
+    Every job in flight gets ``withdrawn`` as its error, so its transcript comes without speakers."""
+    global _diarize_process, _diarize_jobs, _diarize_device_index, _diarize_uuid, _diarize_host_pid
 
     if _diarize_process is not None:
         print(f"[Diarize] Ending worker (PID {_diarize_process.pid}, GPU {_diarize_device_index})", flush=True)
@@ -1063,15 +1127,9 @@ def _kill_diarize_worker(withdrawn: str = "") -> str:
             return still_running
         _diarize_process = None
 
-    if _diarize_request_queue is not None:
-        _diarize_request_queue.close()
-    if _diarize_result_queue is not None:
-        if _diarize_busy:
-            _diarize_result_queue.put({"error": f"diarization withdrawn: {withdrawn or 'the worker was ended'}"})
-        else:
-            _diarize_result_queue.close()
-    _diarize_request_queue = None
-    _diarize_result_queue = None
+    if _diarize_jobs is not None:
+        _diarize_jobs.end(withdrawn or "the worker was ended")
+        _diarize_jobs = None
     _diarize_device_index = None
     _diarize_uuid = ""
     _diarize_host_pid = None
@@ -1093,42 +1151,36 @@ def _reset_diarize_ttl():
 def _end_idle_diarize_worker() -> None:
     """What the idle timer does when it runs out: as for the GPU worker (_end_idle_gpu_worker)."""
     with _diarize_lock:
-        if threading.current_thread() is _diarize_ttl_timer and not _diarize_busy:
+        if threading.current_thread() is _diarize_ttl_timer and not _diarize_busy():
             _kill_diarize_worker()
 
 
-def _diarize_submit(audio_path: str, num_speakers: int = 0) -> bool:
-    """Queue a diarization job — returns immediately so Whisper can run in
-    parallel on its own card. Result is picked up by _diarize_collect()."""
-    global _diarize_busy
+def _diarize_submit(audio_path: str, num_speakers: int = 0) -> DiarizeTicket | None:
+    """Queue a diarization job — returns immediately so Whisper can run in parallel on its own card; None when no
+    worker can be started. The result is picked up by _diarize_collect() with the ticket."""
     with _diarize_lock:
         if (_diarize_process is None or not _diarize_process.is_alive()) and not _start_diarize_worker():
-            return False
-        assert _diarize_request_queue is not None  # the worker is alive here
-        _diarize_request_queue.put({"audio_path": audio_path,
-                                    "num_speakers": num_speakers})
-        _diarize_busy = True
-    return True
+            return None
+        jobs = _diarize_jobs
+        assert jobs is not None  # the worker is alive here
+        return jobs, jobs.submit({"audio_path": audio_path, "num_speakers": num_speakers})
 
 
-def _diarize_collect(timeout: int) -> dict | None:
-    """Wait for the queued diarization result."""
-    global _diarize_busy
-    results = _diarize_result_queue
-    if results is None:
-        _diarize_busy = False
-        return None
+def _diarize_collect(ticket: DiarizeTicket, timeout: int) -> dict:
+    """Wait for the result of this diarization job: its turns and speakers, or its error."""
+    jobs, number = ticket
     try:
-        result = results.get(timeout=timeout)
-        _reset_diarize_ttl()
-        return result
+        result = jobs.result(number, timeout)
     except queue.Empty:
-        # The worker would still put this result in the queue, and the next diarization would take it as its own.
+        # The worker would still deliver the result late; it is ended, as the GPU worker after its timeout.
         with _diarize_lock:
-            _kill_diarize_worker(f"no result within {timeout} s")
+            if _diarize_jobs is jobs:  # not a worker started since
+                _kill_diarize_worker(f"no result within {timeout} s")
         return {"error": f"Diarization timeout ({timeout}s)"}
-    finally:
-        _diarize_busy = False
+    if "withdrawn" in result:
+        return {"error": f"diarization withdrawn: {result['withdrawn']}"}
+    _reset_diarize_ttl()
+    return result
 
 
 def _smooth_speakers(merged: list, min_run: int = 2) -> list:
@@ -1342,7 +1394,7 @@ def health():
         "gpu_model": gpu["model"],
         "gpu_device_index": _gpu_device_index,
         "gpu_ttl_minutes": _config["gpu_ttl_minutes"],
-        "gpu_busy": _gpu_busy,
+        "gpu_busy": _gpu_busy(),
         "gpu_ttl_remaining_seconds": _gpu_ttl_remaining_s(),
     })
 
@@ -1393,6 +1445,10 @@ def _label(candidate: dict) -> str:
     return f"{where}{candidate['device']} {candidate['engine']} {detail}"
 
 
+# What each other machine answered to `GET /health` during one recording, or why it did not (see _ask_host).
+HostAnswers = dict[str, dict | RemoteUnavailable]
+
+
 @dataclass
 class Job:
     """One recording on its way through the plan."""
@@ -1402,8 +1458,13 @@ class Job:
     diarize: bool
     num_speakers: int
     speech_span: bool = False
-    diarize_queued: bool = False
+    diarize_ticket: DiarizeTicket | None = None  # the local diarization, once queued
     diarize_tried: bool = False
+    hosts_asked: HostAnswers = field(default_factory=dict)
+
+    @property
+    def diarize_queued(self) -> bool:
+        return self.diarize_ticket is not None
 
     @property
     def wants_segments(self) -> bool:
@@ -1420,11 +1481,22 @@ class Job:
         # The worker reads the decoded PCM, so a failed conversion means no speaker labels, never a broken run; so does
         # a GPU lost while its card is sought (the restart is under way), also for a candidate on the CPU.
         try:
-            self.diarize_queued = self.work_path != self.upload_path and _diarize_submit(self.work_path, self.num_speakers)
+            self.diarize_ticket = _diarize_submit(self.work_path, self.num_speakers) if self.work_path != self.upload_path else None
         except GpuLost:
-            self.diarize_queued = False
+            self.diarize_ticket = None
         if not self.diarize_queued:
             print("[Diarize] Could not start — returning plain transcript", flush=True)
+
+    def take_diarization(self) -> DiarizeTicket | None:
+        """The queued local diarization, handed out once: whoever takes it collects its result."""
+        ticket, self.diarize_ticket = self.diarize_ticket, None
+        return ticket
+
+    def drop_diarization(self) -> None:
+        """A local diarization nobody took (another machine transcribed, nothing could, an error): its job is waited
+        for briefly and then let go, so that it does not count as in flight any more (_diarize_collect)."""
+        if (ticket := self.take_diarization()) is not None:
+            _diarize_collect(ticket, timeout=10)
 
 
 def _speech_span(segments: list) -> tuple[float | None, float | None]:
@@ -1464,7 +1536,7 @@ def _run_on_host(candidate: dict, job: Job) -> dict:
     """Hand the recording to the suite on another machine. :class:`RemoteUnavailable` when it cannot
     take it; its answer is taken over as it is."""
     host = _host_named(candidate["host"])
-    probe_host(host, _config["host_probe_timeout_ms"] / 1000)
+    _ask_host(host.name, job.hosts_asked)  # a machine that is off is known from its short limit, not the long one below
     print(f"[STT] Handing over to {host.name}: {_label(candidate)}", flush=True)
     started = time.time()
     result = transcribe_on_host(host, job.upload_path, _remote_fields(candidate, job), _config["host_timeout_s"])
@@ -1520,33 +1592,38 @@ def _is_loaded_on_host(candidate: dict, health: dict) -> bool:
     return health["cpu_loaded"] and health["cpu_model"] == name
 
 
-def _require_loaded(candidate: dict, hosts_asked: dict[str, dict | RemoteUnavailable]) -> None:
+def _ask_host(name: str, hosts_asked: HostAnswers) -> dict:
+    """The `GET /health` answer of that machine (within the probe's short limit); :class:`RemoteUnavailable` when it
+    does not answer. Each machine is asked once per recording (`hosts_asked`, kept by the Job): the walk of the auto
+    list and the hand-over share the answer, and a failure is raised again without asking anew."""
+    if name not in hosts_asked:
+        try:
+            hosts_asked[name] = host_health(_host_named(name), _config["host_probe_timeout_ms"] / 1000)
+        except RemoteUnavailable as unavailable:
+            hosts_asked[name] = unavailable
+    answer = hosts_asked[name]
+    if isinstance(answer, RemoteUnavailable):
+        raise answer
+    return answer
+
+
+def _require_loaded(candidate: dict, hosts_asked: HostAnswers) -> None:
     """:class:`NotLoaded` unless the candidate's model is in memory, :class:`RemoteUnavailable` when its machine
-    does not answer. Each machine is asked once (`hosts_asked`, kept by the walk), also for its failure."""
-    if not candidate["host"]:
-        loaded = _is_loaded_here(candidate)
+    does not answer (_ask_host)."""
+    if candidate["host"]:
+        loaded = _is_loaded_on_host(candidate, _ask_host(candidate["host"], hosts_asked))
     else:
-        if candidate["host"] not in hosts_asked:
-            try:
-                hosts_asked[candidate["host"]] = host_health(_host_named(candidate["host"]),
-                                                             _config["host_probe_timeout_ms"] / 1000)
-            except RemoteUnavailable as unavailable:
-                hosts_asked[candidate["host"]] = unavailable
-        answer = hosts_asked[candidate["host"]]
-        if isinstance(answer, RemoteUnavailable):
-            raise answer
-        loaded = _is_loaded_on_host(candidate, answer)
+        loaded = _is_loaded_here(candidate)
     if not loaded:
         raise NotLoaded("not loaded — loading in the background for the next recording")
 
 
-def _skip_unloaded(plan: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+def _skip_unloaded(plan: list[dict], hosts_asked: HostAnswers) -> tuple[list[dict], list[dict], list[dict]]:
     """`device=auto` should not wait for a load when an entry further down is ready (the GPU worker ended after its
     idle time, the model of the other machine is gone). Walks the plan to the first entry whose model is in memory.
     Returns the plan from there, the entries in front of it that are left out (with the reason: not loaded, or the
     machine does not answer) and, of those, the ones to load in the background (_warm_for_next_recording). Without
     a loaded entry the plan stays as it is: it loads as it goes."""
-    hosts_asked: dict[str, dict | RemoteUnavailable] = {}
     skipped: list[dict] = []
     cold: list[dict] = []
     for position, candidate in enumerate(plan):
@@ -1611,7 +1688,7 @@ def _run_plan(plan: list[dict], job: Job) -> tuple[dict, list[dict], dict]:
     the recording goes to (two entries on one device of one machine), and it would hold the placement lock a local
     diarization needs to start. Raises :class:`CandidateUnavailable` when no candidate could (a single candidate, or a
     list that does not end with the CPU)."""
-    plan, skipped, cold = _skip_unloaded(plan)
+    plan, skipped, cold = _skip_unloaded(plan, job.hosts_asked)
     try:
         return _first_that_transcribes(plan, job, skipped)
     finally:
@@ -1635,7 +1712,7 @@ def _first_that_transcribes(plan: list[dict], job: Job, skipped: list[dict]) -> 
                 skipped += [{"tried": _label(c), "reason": str(unavailable)} for c in withdrawn]
                 remaining = [c for c in remaining if c not in withdrawn]
             elif isinstance(unavailable, HostUnreachable):
-                # Asking the same machine again for its next entry would only wait out the probe once more.
+                # Its other entries would only meet the same failure (_ask_host keeps it for this recording).
                 # A machine that answers but refuses (503: its card is full) keeps its other entries.
                 unreachable = [c for c in remaining if c["host"] == candidate["host"]]
                 skipped += [{"tried": _label(c), "reason": str(unavailable)} for c in unreachable]
@@ -1810,50 +1887,53 @@ def transcribe():
         job = Job(upload_path=tmp_path, work_path=work_path, language=language, diarize=diarize, num_speakers=num_speakers,
                   speech_span=speech_span)
         try:
-            result, skipped, done_by = _run_plan(plan, job)
-        except CandidateUnavailable as unavailable:
-            # 503 (not 500): tells the client "nothing can take this now" — distinct from real errors.
-            # Which device to use instead is the client's choice (or `device=auto`).
-            if job.diarize_queued:
-                _diarize_collect(timeout=10)  # drain, worker already ran
-            return _error(503, "unavailable", f"Unavailable: {unavailable}")
-        if "error" in result:
-            return _error(500, "transcription_failed", result["error"])
-
-        result["host"] = done_by["host"] or MACHINE
-        if done_by["host"]:
-            # The other machine's answer carries its own speaker labels and speech span; the local diarization,
-            # started before the plan came to it, is of no use.
-            if job.diarize_queued:
-                _diarize_collect(timeout=10)
-        else:
-            if job.speech_span:
-                result["speech_start"], result["speech_end"] = _speech_span(result["segments"])
-            if job.diarize_queued:
-                _add_speakers(result)
-        result.pop("segments", None)
-        if skipped:
-            result["fallback"] = skipped
-
-        return jsonify(result)
+            return _answer(plan, job)
+        finally:
+            job.drop_diarization()  # whatever ended the request, a diarization nobody took is let go
     finally:
         Path(tmp_path).unlink(missing_ok=True)
         if work_path != tmp_path:
             Path(work_path).unlink(missing_ok=True)
 
 
-def _add_speakers(result: dict) -> None:
+def _answer(plan: list[dict], job: Job):
+    """The answer to /transcribe once the recording is saved and decoded: walk the plan, then lay the speech span and
+    the local speaker labels over the result."""
+    try:
+        result, skipped, done_by = _run_plan(plan, job)
+    except CandidateUnavailable as unavailable:
+        # 503 (not 500): tells the client "nothing can take this now" — distinct from real errors.
+        # Which device to use instead is the client's choice (or `device=auto`).
+        return _error(503, "unavailable", f"Unavailable: {unavailable}")
+    if "error" in result:
+        return _error(500, "transcription_failed", result["error"])
+
+    result["host"] = done_by["host"] or MACHINE
+    # Another machine's answer carries its own speaker labels and speech span; a local diarization, started before
+    # the plan came to it, is of no use (transcribe() lets it go).
+    if not done_by["host"]:
+        if job.speech_span:
+            result["speech_start"], result["speech_end"] = _speech_span(result["segments"])
+        if (ticket := job.take_diarization()) is not None:
+            _add_speakers(result, ticket)
+    result.pop("segments", None)
+    if skipped:
+        result["fallback"] = skipped
+    return jsonify(result)
+
+
+def _add_speakers(result: dict, ticket: DiarizeTicket) -> None:
     """The speaker labels of the local diarization, laid over the word times of this machine's transcript; when the
     diarization failed, the reason instead (the plain transcript is still valid, so the request does not fail)."""
-    dia = _diarize_collect(timeout=_GPU_RESULT_TIMEOUT_S)
+    dia = _diarize_collect(ticket, timeout=_GPU_RESULT_TIMEOUT_S)
     segments = result.get("segments")
-    if dia and "turns" in dia and segments:
+    if "turns" in dia and segments:
         merged = _smooth_speakers(_merge_speakers(segments, dia["turns"]))
         result["text_speakers"] = _format_speaker_text(merged)
         result["speakers"] = dia["speakers"]
         result["diarize_time"] = dia["time"]
     else:
-        result["diarize_error"] = (dia or {}).get("error", "no diarization result")
+        result["diarize_error"] = dia.get("error", "no word times to lay the speakers over")
 
 
 def _gpu_worker_entry(host: str, engine: str, model: str, busy: bool, ttl_remaining_seconds: float | None) -> dict:
@@ -1879,7 +1959,7 @@ def _gpu_workers(loaded: dict) -> list[dict]:
     workers = []
     if loaded["gpu"] is not None:
         workers.append(_gpu_worker_entry(MACHINE, loaded["gpu"]["engine"], loaded["gpu"]["model"],
-                                         _gpu_busy, _gpu_ttl_remaining_s()))
+                                         _gpu_busy(), _gpu_ttl_remaining_s()))
     gpu_hosts = {entry["host"] for entry in _config["auto_chain"] if entry["enabled"] and entry["device"] == "cuda"}
     hosts = [host for host in _config["hosts"] if host["name"] in gpu_hosts]
     if hosts:
@@ -1905,7 +1985,7 @@ def status():
         "gpu_loaded": gpu_ready,
         "gpu_loaded_engine": loaded["gpu"]["engine"] if gpu_ready else None,
         "gpu_loaded_model": loaded["gpu"]["model"] if gpu_ready else None,
-        "gpu_busy": _gpu_busy,
+        "gpu_busy": _gpu_busy(),
         "gpu_ttl_remaining_seconds": _gpu_ttl_remaining_s(),
         # The GPU workers a dictation can run on (this machine's first, host == machine), so that a program
         # shows its GPU sign also when the card is on another machine; gpu_loaded etc. stay this machine's own.
@@ -1966,7 +2046,7 @@ def burn_in_start():
         return _error(400, "bad_request", f"Invalid engine or model: {engine} {model}")
     if _burn_in["running"]:
         return _error(409, "burn_in_running", "a burn-in is running, one at a time")
-    if _gpu_busy:
+    if _gpu_busy():
         return _error(409, "gpu_busy", "the GPU is transcribing")
     if refusal := _loading_refusal():
         return _error(409, "model_loading", refusal)
@@ -2013,10 +2093,10 @@ def gpu_holders():
     holders = []
     if _gpu_worker_alive():
         holders.append({"item": "gpu-worker", "gpu_uuids": [_gpu_uuid],
-                        "memory_mib": _memory_by_card(_gpu_uuid, _gpu_host_pid), "busy": _gpu_busy})
+                        "memory_mib": _memory_by_card(_gpu_uuid, _gpu_host_pid), "busy": _gpu_busy()})
     if _diarize_process is not None and _diarize_process.is_alive():
         holders.append({"item": "diarize-worker", "gpu_uuids": [_diarize_uuid],
-                        "memory_mib": _memory_by_card(_diarize_uuid, _diarize_host_pid), "busy": _diarize_busy})
+                        "memory_mib": _memory_by_card(_diarize_uuid, _diarize_host_pid), "busy": _diarize_busy()})
     return jsonify({"holders": holders})
 
 
@@ -2054,7 +2134,7 @@ def _release_gpu_item(item: str, force: bool, reason: str) -> dict:
         lock, kill = _diarize_lock, _kill_diarize_worker
     with lock:
         process = _gpu_process if item == "gpu-worker" else _diarize_process
-        busy = _gpu_busy if item == "gpu-worker" else _diarize_busy
+        busy = _gpu_busy() if item == "gpu-worker" else _diarize_busy()
         if process is None or not process.is_alive():
             return {"item": item, "outcome": "not_running", "detail": "nothing runs"}
         if busy and not force:

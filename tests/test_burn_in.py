@@ -22,7 +22,7 @@ def client():
 def clean_state(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setitem(server._config, "headroom_mib", 256)
     monkeypatch.setattr(server, "_burn_in", {"running": False, "engine": None, "model": None, "peak_mib": 0, "error": None})
-    monkeypatch.setattr(server, "_gpu_busy", False)
+    monkeypatch.setattr(server, "_gpu_busy", lambda: False)
     monkeypatch.setattr(server, "_VRAM_MIB", {"whisper": dict.fromkeys(server.AVAILABLE_MODELS, 1000), "parakeet": dict.fromkeys(server.PARAKEET_QUALITIES, 3000)})
     monkeypatch.setattr(server, "_VRAM_MEASURED", {})
     monkeypatch.setattr(server, "_VRAM_MEASURED_FILE", tmp_path / "vram_measured.json")
@@ -82,7 +82,7 @@ def test_one_burn_in_at_a_time(client, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_no_burn_in_while_the_gpu_transcribes(client, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(server, "_gpu_busy", True)
+    monkeypatch.setattr(server, "_gpu_busy", lambda: True)
     answer = client.post("/burn-in", json={"engine": "whisper", "model": "tiny"})
     assert (answer.status_code, answer.get_json()["error"]) == (409, "gpu_busy")
 

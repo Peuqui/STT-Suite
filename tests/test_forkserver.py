@@ -61,9 +61,9 @@ class _RecordedProcess:
 @pytest.fixture
 def recorded_start(monkeypatch: pytest.MonkeyPatch) -> _RecordedStart:
     """The worker state is put back after the test (the starts that fail end by clearing it anyway)."""
-    for name in ("_gpu_process", "_gpu_request_queue", "_gpu_result_queue", "_gpu_device_index", "_gpu_model_name",
+    for name in ("_gpu_process", "_gpu_jobs", "_gpu_device_index", "_gpu_model_name",
                  "_gpu_uuid", "_gpu_engine", "_gpu_quality", "_gpu_host_pid",
-                 "_diarize_process", "_diarize_request_queue", "_diarize_result_queue", "_diarize_device_index",
+                 "_diarize_process", "_diarize_jobs", "_diarize_device_index",
                  "_diarize_uuid", "_diarize_host_pid"):
         monkeypatch.setattr(server, name, getattr(server, name))
     monkeypatch.setattr(server, "_card_processes", lambda uuid: {})

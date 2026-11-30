@@ -1,4 +1,6 @@
 """The suites' common GPU release API: /gpu/holders and /gpu/release; /unload is for the CPU models only."""
+import queue
+import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -26,16 +28,15 @@ class FakeProcess:
         return self.alive
 
 
-class FakeQueue:
+class FakeQueue(queue.Queue[Any]):
+    """A worker's queue as the service sees it: a queue that can be closed."""
+
     def __init__(self) -> None:
-        self.closed = False
-        self.items: list[Any] = []
+        super().__init__()
+        self.closed = threading.Event()
 
     def close(self) -> None:
-        self.closed = True
-
-    def put(self, item: Any) -> None:
-        self.items.append(item)
+        self.closed.set()
 
 
 # nvidia-smi's processes per card (host PIDs): the GPU worker, another program, the diarization worker.
@@ -45,27 +46,34 @@ CARD_PROCESSES = {"GPU-bbbb": {9001: 3720, 555: 20000}, "GPU-cccc": {9002: 1800}
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     for name, value in {
-        "_gpu_process": None, "_gpu_busy": False, "_gpu_uuid": "", "_gpu_host_pid": None,
-        "_gpu_request_queue": None, "_gpu_result_queue": None,
-        "_diarize_process": None, "_diarize_busy": False, "_diarize_uuid": "", "_diarize_host_pid": None,
-        "_diarize_request_queue": None, "_diarize_result_queue": None,
+        "_gpu_process": None, "_gpu_jobs": None, "_gpu_uuid": "", "_gpu_host_pid": None,
+        "_diarize_process": None, "_diarize_jobs": None, "_diarize_uuid": "", "_diarize_host_pid": None,
     }.items():
         monkeypatch.setattr(server, name, value)
     server.app.testing = True
     with server.app.test_client() as test_client:
         yield test_client
+    if server._gpu_jobs is not None:
+        server._gpu_jobs.end("the test is over")  # stops its reader
 
 
-def gpu_worker(monkeypatch: pytest.MonkeyPatch, busy: bool = False, stubborn: bool = False) -> FakeQueue:
-    results = FakeQueue()
+class Worker:
+    """A GPU worker's jobs and its queues; a busy one has a job in flight."""
+
+    def __init__(self, busy: bool) -> None:
+        self.requests, self.results = FakeQueue(), FakeQueue()
+        self.jobs = server.WorkerJobs("GPU worker", self.requests, self.results)
+        self.number = self.jobs.submit({"audio_path": "a.wav"}) if busy else None
+
+
+def gpu_worker(monkeypatch: pytest.MonkeyPatch, busy: bool = False, stubborn: bool = False) -> Worker:
+    worker = Worker(busy)
     monkeypatch.setattr(server, "_gpu_process", FakeProcess(4711, stubborn))
-    monkeypatch.setattr(server, "_gpu_busy", busy)
+    monkeypatch.setattr(server, "_gpu_jobs", worker.jobs)
     monkeypatch.setattr(server, "_gpu_uuid", "GPU-bbbb")
     monkeypatch.setattr(server, "_gpu_host_pid", 9001)
     monkeypatch.setattr(server, "_card_processes", lambda uuid: CARD_PROCESSES.get(uuid, {}))
-    monkeypatch.setattr(server, "_gpu_request_queue", FakeQueue())
-    monkeypatch.setattr(server, "_gpu_result_queue", results)
-    return results
+    return worker
 
 
 def release(client: Any, **body: Any) -> tuple[int, list[tuple[str, str]]]:
@@ -104,17 +112,18 @@ def test_busy_worker_is_left_alone_without_force(client: Any, monkeypatch: pytes
 
 
 def test_force_ends_a_busy_worker_and_tells_the_transcription(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    results = gpu_worker(monkeypatch, busy=True)
+    worker = gpu_worker(monkeypatch, busy=True)
+    assert worker.number is not None
     assert release(client, items=["gpu-worker"], force=True, reason="loading X") == (200, [("gpu-worker", "released")])
     assert server._gpu_process is None and server._gpu_uuid == ""
     # The waiting /transcribe reads the reason and treats it as "GPU unavailable".
-    assert results.items == [{"withdrawn": "loading X"}] and not results.closed
+    assert worker.jobs.result(worker.number, 1) == {"withdrawn": "loading X"}
 
 
 def test_idle_worker_released_and_queues_closed(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    results = gpu_worker(monkeypatch)
+    worker = gpu_worker(monkeypatch)
     assert release(client, items=["gpu-worker"]) == (200, [("gpu-worker", "released")])
-    assert results.closed and results.items == []
+    assert worker.results.closed.wait(5) and worker.requests.closed.wait(5)  # closed by its reader as it stops
 
 
 def test_a_worker_that_survives_the_kill_is_failed_not_released(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -143,24 +152,22 @@ def test_unload_is_for_the_cpu_models_only(client: Any) -> None:
     assert response.status_code == 200 and response.get_json()["success"] is True
 
 
-class AnsweringQueue(FakeQueue):
-    def __init__(self, answer: dict[str, Any]) -> None:
-        super().__init__()
-        self.answer = answer
+class WithdrawingQueue(FakeQueue):
+    """The worker's request queue: as the job arrives, GPU-Orc takes the card back."""
 
-    def get(self, timeout: float | None = None) -> dict[str, Any]:
-        return self.answer
+    def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+        assert server._gpu_jobs is not None
+        server._gpu_jobs.end("GPU-Orc: loading X")
 
 
 def test_a_withdrawn_gpu_counts_as_unavailable_so_auto_goes_on_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "_gpu_process", FakeProcess(4711))
     monkeypatch.setattr(server, "_gpu_engine", "whisper")
     monkeypatch.setattr(server, "_gpu_model_name", "large-v3")
-    monkeypatch.setattr(server, "_gpu_request_queue", FakeQueue())
-    monkeypatch.setattr(server, "_gpu_result_queue", AnsweringQueue({"withdrawn": "GPU-Orc: loading X"}))
+    monkeypatch.setattr(server, "_gpu_jobs", server.WorkerJobs("GPU worker", WithdrawingQueue(), FakeQueue()))
     with pytest.raises(server.GpuWithdrawn, match="withdrawn: GPU-Orc: loading X"):
         server._transcribe_gpu("audio.wav", "de", False, "whisper", "large-v3", "fp32")
-    assert server._gpu_busy is False
+    assert not server._gpu_busy()
 
 
 _JOB = server.Job("audio.wav", "audio.wav", "de", diarize=False, num_speakers=0)

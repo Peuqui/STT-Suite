@@ -65,9 +65,9 @@ def recording(tmp_path: Path) -> str:
     return str(path)
 
 
-def test_probe_sends_the_token_and_accepts_an_answer(peer: tuple[Peer, str], tmp_path: Path) -> None:
+def test_the_health_question_sends_the_token_and_accepts_an_answer(peer: tuple[Peer, str], tmp_path: Path) -> None:
     state, url = peer
-    remote.probe(make_host(url, tmp_path), 2)
+    remote.health(make_host(url, tmp_path), 2)
     assert state.requests[0]["path"] == "/health"
     assert state.requests[0]["headers"][TOKEN_HEADER.lower()] == "secret"
     assert state.requests[0]["headers"]["user-agent"] == "STT-Suite"
@@ -75,33 +75,33 @@ def test_probe_sends_the_token_and_accepts_an_answer(peer: tuple[Peer, str], tmp
 
 def test_a_trailing_slash_in_the_url_does_not_matter(peer: tuple[Peer, str], tmp_path: Path) -> None:
     state, url = peer
-    remote.probe(make_host(url + "/", tmp_path), 2)
+    remote.health(make_host(url + "/", tmp_path), 2)
     assert state.requests[0]["path"] == "/health"
 
 
-def test_probe_of_a_port_nobody_listens_on_is_unavailable(tmp_path: Path) -> None:
+def test_the_health_question_of_a_port_nobody_listens_on_is_unavailable(tmp_path: Path) -> None:
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
         port = taken.getsockname()[1]
     with pytest.raises(remote.HostUnreachable, match="Aragon unreachable"):
-        remote.probe(make_host(f"http://127.0.0.1:{port}", tmp_path), 2)
+        remote.health(make_host(f"http://127.0.0.1:{port}", tmp_path), 2)
 
 
-def test_probe_gives_up_at_its_short_limit_on_a_machine_that_does_not_answer(tmp_path: Path) -> None:
+def test_the_health_question_gives_up_at_its_short_limit_on_a_machine_that_does_not_answer(tmp_path: Path) -> None:
     with socket.socket() as silent:  # listens, but never accepts or answers
         silent.bind(("127.0.0.1", 0))
         silent.listen(1)
         started = time.time()
         with pytest.raises(remote.HostUnreachable, match="Aragon unreachable"):
-            remote.probe(make_host(f"http://127.0.0.1:{silent.getsockname()[1]}", tmp_path), 0.3)
+            remote.health(make_host(f"http://127.0.0.1:{silent.getsockname()[1]}", tmp_path), 0.3)
         assert time.time() - started < 2
 
 
-def test_probe_refused_with_a_status_is_unavailable(peer: tuple[Peer, str], tmp_path: Path) -> None:
+def test_the_health_question_refused_with_a_status_is_unavailable(peer: tuple[Peer, str], tmp_path: Path) -> None:
     state, url = peer
     state.status, state.body = 401, json.dumps({"error": "unauthorized", "detail": "wrong token"}).encode()
     with pytest.raises(remote.RemoteUnavailable, match="answered 401: wrong token") as raised:
-        remote.probe(make_host(url, tmp_path), 2)
+        remote.health(make_host(url, tmp_path), 2)
     assert not isinstance(raised.value, remote.HostUnreachable)  # it is there, it refuses
 
 
@@ -109,7 +109,7 @@ def test_without_a_token_nothing_is_sent(peer: tuple[Peer, str], tmp_path: Path,
     state, url = peer
     host = make_host(url, tmp_path, token=None)
     with pytest.raises(remote.RemoteUnavailable, match=f"no token in {host.token_file}"):
-        remote.probe(host, 2)
+        remote.health(host, 2)
     with pytest.raises(remote.RemoteUnavailable, match="no token in"):
         remote.transcribe(host, recording, {}, 2)
     assert state.requests == []
@@ -343,7 +343,7 @@ def workers(through: tuple[Peer, Any], monkeypatch: pytest.MonkeyPatch) -> tuple
     state, client = through
     state.body = _gpu_health()
     monkeypatch.setattr(server, "_gpu_process", None)
-    monkeypatch.setattr(server, "_gpu_busy", False)
+    monkeypatch.setattr(server, "_gpu_busy", lambda: False)
     server._config["auto_chain"] = [_chain_entry("Aragon", "cuda"), _chain_entry(None, "cpu")]
     return state, client, server
 
@@ -359,7 +359,7 @@ def test_health_reports_gpu_busy_and_remaining_time(workers: tuple[Peer, Any, An
     _, client, server = workers
     monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
     monkeypatch.setattr(server, "_gpu_ready", True)  # a live process alone is a worker that is still loading
-    monkeypatch.setattr(server, "_gpu_busy", True)
+    monkeypatch.setattr(server, "_gpu_busy", lambda: True)
     answer = client.get("/health").json
     assert answer["gpu_busy"] is True and answer["gpu_ttl_remaining_seconds"] == server._config["gpu_ttl_minutes"] * 60
 
@@ -379,9 +379,9 @@ def test_the_remaining_time_follows_the_rule(workers: tuple[Peer, Any, Any], mon
     assert server._gpu_ttl_remaining_s() is None  # no worker
     monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
     monkeypatch.setattr(server, "_gpu_ready", True)  # a live process alone is a worker that is still loading
-    monkeypatch.setattr(server, "_gpu_busy", True)
+    monkeypatch.setattr(server, "_gpu_busy", lambda: True)
     assert server._gpu_ttl_remaining_s() == 600  # the timer starts with the result
-    monkeypatch.setattr(server, "_gpu_busy", False)
+    monkeypatch.setattr(server, "_gpu_busy", lambda: False)
     monkeypatch.setattr(server, "_last_gpu_request", time.time() - 100)
     assert server._gpu_ttl_remaining_s() == 500
     monkeypatch.setattr(server, "_last_gpu_request", time.time() - 10_000)
@@ -398,7 +398,7 @@ def test_status_lists_the_own_worker_first_under_the_machine_name(workers: tuple
     monkeypatch.setattr(server, "_gpu_ready", True)  # a live process alone is a worker that is still loading
     monkeypatch.setattr(server, "_gpu_engine", "whisper")
     monkeypatch.setattr(server, "_gpu_model_name", "large-v3")
-    monkeypatch.setattr(server, "_gpu_busy", True)
+    monkeypatch.setattr(server, "_gpu_busy", lambda: True)
     own = client.get("/status").json["gpu_workers"]
     assert own == [{"host": server.MACHINE, "engine": "whisper", "model": "large-v3", "busy": True,
                     "ttl_remaining_seconds": server._config["gpu_ttl_minutes"] * 60}]
@@ -443,7 +443,7 @@ def test_status_tells_the_remaining_idle_time_as_health_does(workers: tuple[Peer
     assert client.get("/status").json["gpu_ttl_remaining_seconds"] is None
     monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
     monkeypatch.setattr(server, "_gpu_ready", True)
-    monkeypatch.setattr(server, "_gpu_busy", True)
+    monkeypatch.setattr(server, "_gpu_busy", lambda: True)
     assert client.get("/status").json["gpu_ttl_remaining_seconds"] == client.get("/health").json["gpu_ttl_remaining_seconds"] == 600
 
 

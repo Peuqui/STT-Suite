@@ -201,7 +201,7 @@ def gpu_worker(req_queue: JobQueue, res_queue: JobQueue,
                                      "cuda")
         except Exception as e:  # noqa: BLE001 — a failed job is the caller's answer, the worker goes on
             result = {"error": str(e)}
-        res_queue.put(result)
+        res_queue.put({**result, "job": job["job"]})  # its number: the service hands it to the request that waits
 
 
 def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
@@ -256,9 +256,7 @@ def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
         job = req_queue.get()
         try:
             t0 = time.time()
-            kwargs = {}
-            if job.get("num_speakers"):
-                kwargs["num_speakers"] = int(job["num_speakers"])
+            kwargs = {"num_speakers": job["num_speakers"]} if job["num_speakers"] else {}  # 0: pyannote estimates
             waveform, sample_rate = load_wav16k(job["audio_path"])
             output = pipeline({"waveform": waveform, "sample_rate": sample_rate},
                               **kwargs)
@@ -271,7 +269,7 @@ def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
             elapsed = time.time() - t0
             print(f"[Diarize] {len(turns)} turns, {len(speakers)} speaker(s) "
                   f"({elapsed:.1f}s)", flush=True)
-            res_queue.put({"turns": turns, "speakers": speakers,
-                           "time": round(elapsed, 3)})
+            result = {"turns": turns, "speakers": speakers, "time": round(elapsed, 3)}
         except Exception as e:  # noqa: BLE001 — a failed job is the caller's answer, the worker goes on
-            res_queue.put({"error": str(e)})
+            result = {"error": str(e)}
+        res_queue.put({**result, "job": job["job"]})  # its number, as the GPU worker

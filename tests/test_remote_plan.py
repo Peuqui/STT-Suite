@@ -25,7 +25,6 @@ class Calls:
     """What the stand-ins for the other machine and for the local engines were asked."""
 
     def __init__(self) -> None:
-        self.probed: list[str] = []
         self.sent: list[dict[str, str]] = []
         self.local: list[str] = []
         self.diarize_submitted: list[tuple[str, int]] = []
@@ -54,11 +53,11 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> Calls:
     monkeypatch.setattr(server, "_transcribe_parakeet_cpu", lambda path, language, quality, segments: local("cpu")(segments))
     monkeypatch.setattr(server, "_transcribe_gpu", lambda *args, **kwargs: local("cuda")())
 
-    def submit(path: str, num_speakers: int = 0) -> bool:
+    def submit(path: str, num_speakers: int = 0) -> Any:
         seen.diarize_submitted.append((path, num_speakers))
-        return True
+        return ("jobs", len(seen.diarize_submitted))  # a ticket
 
-    def collect(timeout: int) -> dict[str, Any]:
+    def collect(ticket: Any, timeout: int) -> dict[str, Any]:
         seen.collected.append(timeout)
         return {"turns": [(0.0, 1.0, "SPEAKER_00")], "speakers": ["SPEAKER_00"], "time": 0.5}
 
@@ -79,12 +78,11 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> Calls:
 
 @pytest.fixture
 def host_answers(calls: Calls, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Install the other machine's behaviour: a dict to answer with, or an exception to raise."""
+    """Install the other machine's behaviour: what its /health raises (`probe`), and its answer to the recording, a dict
+    to answer with or an exception to raise."""
     def install(probe: Exception | None = None, answer: dict[str, Any] | Exception | None = None) -> None:
-        def probe_host(host: remote.Host, timeout_s: float) -> None:
-            calls.probed.append(f"{host.name}:{timeout_s}")
-            if probe:
-                raise probe
+        if probe:
+            calls.health_of_host["Aragon"] = probe
 
         def transcribe_on_host(host: remote.Host, file_path: str, fields: dict[str, str], timeout_s: float) -> dict[str, Any]:
             calls.sent.append({"file": file_path, **fields})
@@ -92,7 +90,6 @@ def host_answers(calls: Calls, monkeypatch: pytest.MonkeyPatch) -> Any:
                 raise answer
             return dict(answer or {"text": "from aragon", "device": fields["device"], "host": None})
 
-        monkeypatch.setattr(server, "probe_host", probe_host)
         monkeypatch.setattr(server, "transcribe_on_host", transcribe_on_host)
     return install
 
@@ -119,7 +116,7 @@ def test_an_entry_with_a_host_transcribes_there_and_no_local_candidate_runs(clie
     assert answer.json["host"] == "Aragon"
     assert answer.json["text"] == "from aragon"
     assert calls.local == []
-    assert calls.probed == [f"Aragon:{server._config['host_probe_timeout_ms'] / 1000}"]
+    assert calls.health_asked == ["Aragon"]  # once, for the walk and the hand-over
     assert "fallback" not in answer.json
 
 
@@ -166,7 +163,7 @@ def test_a_host_that_is_off_is_asked_once_and_its_other_entries_pass(client: Any
     # Found live (22.11.2026): with Aragon's suite down, its CPU entry waited out the probe a second time.
     host_answers(probe=remote.HostUnreachable("Aragon unreachable: timed out"))
     answer = post(client, [entry("Aragon", "cuda"), entry(None, "cuda"), entry("Aragon", "cpu"), entry(None, "cpu")])
-    assert len(calls.probed) == 1
+    assert calls.health_asked == ["Aragon"]
     assert calls.local == ["cuda"]
     assert answer.json["fallback"] == [
         {"tried": "Aragon cuda parakeet fp32", "reason": "Aragon unreachable: timed out"},
@@ -534,7 +531,7 @@ def test_the_walk_does_not_wait_for_the_lock_of_a_loading_gpu(calls: Calls, monk
     plan = [server._chain_candidate(entry(None, "cuda")), server._chain_candidate(entry(None, "cpu", "parakeet", "int8"))]
     walked: list[Any] = []
     with server._gpu_lock:  # a warm-up is loading the model right now
-        thread = threading.Thread(target=lambda: walked.append(server._skip_unloaded(plan)))
+        thread = threading.Thread(target=lambda: walked.append(server._skip_unloaded(plan, {})))
         thread.start()
         thread.join(timeout=5)
         assert not thread.is_alive()
@@ -591,7 +588,7 @@ def test_a_remote_cpu_entry_is_ready_when_its_cpu_model_is_the_one(
     assert answer.json["host"] == "Aragon" and calls.sent[0]["device"] == "cpu"
     assert answer.json["fallback"] == [{"tried": "Aragon cuda parakeet fp32", "reason": COLD_REASON}]
     assert warmed == [["Aragon cuda parakeet fp32"]]
-    assert calls.health_asked == ["Aragon"]  # asked once for both entries (the hand-over's own probe is another call)
+    assert calls.health_asked == ["Aragon"]  # asked once for both entries and the hand-over
 
 
 def test_a_host_that_is_off_during_the_walk_is_skipped_with_its_reason_and_not_warmed(
@@ -704,14 +701,19 @@ def test_health_calls_a_loading_worker_not_loaded(client: Any, monkeypatch: pyte
     assert client.get("/health").json["gpu_loaded"] is True
 
 
-class _ReadyQueue:
-    """The worker's result queue: asked for the ready message, it says what the service reports at that moment."""
+class _ReadyQueue(queue.Queue[Any]):
+    """The worker's result queue: asked for the ready message, it says what the service reports at that moment.
+    After that it is an ordinary queue (the reader of the worker's results waits on it)."""
 
     def __init__(self, message: dict[str, Any] | None, while_loading: list[Any], client: Any) -> None:
+        super().__init__()
         self.message, self.while_loading, self.client = message, while_loading, client
 
-    def get(self, timeout: float) -> dict[str, Any]:
+    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        if self.client is None:  # the ready message is through: the reader of the worker's results waits here
+            return super().get(block, timeout)
         self.while_loading.append(self.client.get("/health").json["gpu_loaded"])
+        self.client = None
         if self.message is None:
             raise queue.Empty
         return self.message
@@ -743,12 +745,13 @@ def test_the_spawn_sets_ready_only_with_the_ready_message(
     assert server._spawn_gpu_worker((0, "GPU-0"), "tiny", "float16", "whisper", "fp32") is ready_after
     assert while_loading == [False]  # alive, but not reported as loaded while it loads
     assert server._gpu_ready is ready_after
+    if server._gpu_jobs is not None:
+        server._gpu_jobs.end("the test is over")  # stops its reader
 
 
 def test_ending_the_worker_ends_its_readiness(monkeypatch: pytest.MonkeyPatch) -> None:
     loaded_on_gpu(monkeypatch, "whisper", "tiny")
-    monkeypatch.setattr(server, "_gpu_request_queue", None)
-    monkeypatch.setattr(server, "_gpu_result_queue", None)
+    monkeypatch.setattr(server, "_gpu_jobs", None)
     assert server._kill_gpu_worker() == ""
     assert server._gpu_ready is False
 
@@ -938,3 +941,70 @@ def test_the_background_load_also_starts_when_nothing_could_transcribe(
     warm_threads_done()
     assert answer.status_code == 503
     assert warmed == [["cuda whisper large-v3"]]
+
+
+# ---- one question per machine and recording ------------------------------------------------------
+
+
+@pytest.fixture
+def requests_to_aragon(calls: Calls, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Every request to the other machine as it goes out (below remote.health, so the old separate probe counts too);
+    the returned function sets what its /health answers: a dict, or an exception to raise."""
+    asked: list[str] = []
+    answer: list[dict[str, Any] | Exception] = [{**NOTHING_LOADED, "gpu_loaded": True, "gpu_engine": "whisper",
+                                                  "gpu_model": "large-v3"}]
+
+    def request_json(host: remote.Host, method: str, path: str, timeout_s: float, body: Any = None) -> tuple[int, Any]:
+        asked.append(f"{method} {host.name}{path}")
+        if isinstance(answer[0], Exception):
+            raise answer[0]
+        return 200, answer[0]
+
+    monkeypatch.setattr(remote, "request_json", request_json)
+    monkeypatch.setattr(server, "host_health", remote.health)  # what the service really calls, down to the request
+    monkeypatch.setattr(server, "transcribe_on_host", lambda host, path, fields, timeout_s: {"text": "from aragon"})
+    monkeypatch.setattr(server, "warm_on_host", lambda host, fields, timeout_s: {})
+    monkeypatch.setattr(server, "_transcribe_gpu", lambda *a, **k: (_ for _ in ()).throw(server.GpuUnavailable("no room")))
+
+    def health_answers(health: dict[str, Any] | Exception) -> None:
+        answer[0] = health
+    return asked, health_answers
+
+
+@pytest.mark.parametrize("chain", [
+    [entry("Aragon", "cuda", "whisper", "large-v3")],  # the walk finds the model ready there, the hand-over goes there
+    [entry("Aragon", "cuda", "whisper", "large-v3"), entry("Aragon", "cpu", "whisper", "tiny"), entry(None, "cpu", "whisper", "tiny")],
+    [entry(None, "cuda", "whisper", "tiny"), entry("Aragon", "cpu", "whisper", "tiny")],  # nothing ready, the local GPU has no room
+])
+def test_another_machine_is_asked_once_per_recording(
+    client: Any, calls: Calls, requests_to_aragon: Any, chain: list[dict[str, Any]],
+) -> None:
+    asked, _ = requests_to_aragon
+    answer = post(client, chain)
+    warm_threads_done()
+    assert answer.json["host"] == "Aragon"
+    assert asked == ["GET Aragon/health"]
+
+
+def test_a_machine_found_off_by_the_walk_is_not_asked_again_by_the_hand_over(
+    client: Any, calls: Calls, requests_to_aragon: Any,
+) -> None:
+    asked, health_answers = requests_to_aragon
+    health_answers(remote.HostUnreachable("Aragon unreachable: timed out"))
+    answer = post(client, [entry("Aragon", "cuda"), entry(None, "cpu", "whisper", "tiny")])
+    assert answer.json["host"] == "Mini"
+    assert answer.json["fallback"] == [{"tried": "Aragon cuda parakeet fp32", "reason": "Aragon unreachable: timed out"}]
+    assert asked == ["GET Aragon/health"]
+
+
+def test_a_diarization_is_let_go_also_when_the_transcription_breaks(
+    client: Any, calls: Calls, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Left waiting, the job would count as in flight for good: no release and no idle timer would end the worker.
+    def broken(*args: Any) -> dict[str, Any]:
+        raise RuntimeError("the engine broke")
+
+    monkeypatch.setattr(server, "_transcribe_cpu", broken)
+    with pytest.raises(RuntimeError, match="the engine broke"):
+        post(client, [entry(None, "cpu", "whisper", "tiny")], diarize="1")
+    assert len(calls.diarize_submitted) == 1 and calls.collected == [10]

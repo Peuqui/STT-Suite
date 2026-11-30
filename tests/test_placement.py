@@ -232,12 +232,22 @@ def test_a_worker_that_already_holds_the_model_works_on_while_another_loads(monk
     monkeypatch.setattr(server, "_gpu_engine", "whisper")
     monkeypatch.setattr(server, "_gpu_model_name", "tiny")
     monkeypatch.setattr(server, "_burn_in", {"running": False})
-    queue_in: queue.Queue[dict[str, Any]] = queue.Queue()
-    queue_out: queue.Queue[dict[str, Any]] = queue.Queue()
-    queue_out.put({"text": "ok", "time": 0.1})
-    monkeypatch.setattr(server, "_gpu_request_queue", queue_in)
-    monkeypatch.setattr(server, "_gpu_result_queue", queue_out)
+    class Queue(queue.Queue[Any]):
+        def close(self) -> None:
+            pass
+
+    results = Queue()
+
+    class Worker(Queue):
+        """The worker's request queue: the job is done at once."""
+
+        def put(self, job: Any, block: bool = True, timeout: float | None = None) -> None:
+            results.put({"text": "ok", "time": 0.1, "job": job["job"]})
+
+    jobs = server.WorkerJobs("GPU worker", Worker(), results)
+    monkeypatch.setattr(server, "_gpu_jobs", jobs)
     assert server._transcribe_gpu("a.wav", "de", False, "whisper", "tiny", "fp32")["text"] == "ok"
+    results.put(None)  # stops its reader
 
 
 def test_the_diarization_waits_for_the_green_light_too(monkeypatch: pytest.MonkeyPatch) -> None:
