@@ -64,7 +64,7 @@
         "kind": "html",
         "css": "ui/dictation-badge.css",
         "page": "ui/badge.html",
-        "uses": "ui/badge.html and ui/badge.js (the badge that follows the pointer); the tray icon (src-tauri/src/tray.rs) and the program icon are the files below",
+        "uses": "ui/badge.html and ui/badge.js (the badge that follows the pointer, with the GPU mark); the tray icon (src-tauri/src/tray.rs) and the program icon are the files below",
         "raster_stamp": "src-tauri/icons/badge-source.sha256",
         "overview": "docs/icons.png",
         "raster": [
