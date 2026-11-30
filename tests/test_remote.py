@@ -128,6 +128,25 @@ def test_transcribe_posts_the_recording_as_a_form_with_the_token(peer: tuple[Pee
         assert field in sent["body"]
 
 
+def test_warm_posts_the_fields_as_json_with_the_token(peer: tuple[Peer, str], tmp_path: Path) -> None:
+    state, url = peer
+    state.body = json.dumps({"loaded": {"engine": "whisper", "model": "large-v3"}}).encode()
+    fields = {"device": "cuda", "engine": "whisper", "model": "large-v3"}
+    assert remote.warm(make_host(url, tmp_path), fields, 5) == {"loaded": {"engine": "whisper", "model": "large-v3"}}
+    sent = state.requests[0]
+    assert (sent["method"], sent["path"]) == ("POST", "/warm")
+    assert sent["headers"][TOKEN_HEADER.lower()] == "secret"
+    assert sent["headers"]["content-type"] == "application/json"
+    assert json.loads(sent["body"]) == fields
+
+
+def test_a_refused_warm_names_the_reason(peer: tuple[Peer, str], tmp_path: Path) -> None:
+    state, url = peer
+    state.status, state.body = 503, json.dumps({"error": "unavailable", "detail": "Unavailable: no room"}).encode()
+    with pytest.raises(remote.RemoteUnavailable, match="Aragon answered 503: Unavailable: no room"):
+        remote.warm(make_host(url, tmp_path), {"device": "cuda"}, 5)
+
+
 @pytest.mark.parametrize("status", [503, 500, 400])
 def test_a_refusal_carries_status_and_detail_of_the_other_side(peer: tuple[Peer, str], tmp_path: Path, recording: str, status: int) -> None:
     state, url = peer
@@ -339,6 +358,7 @@ class _LiveProcess:
 def test_health_reports_gpu_busy_and_remaining_time(workers: tuple[Peer, Any, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     _, client, server = workers
     monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_ready", True)  # a live process alone is a worker that is still loading
     monkeypatch.setattr(server, "_gpu_busy", True)
     answer = client.get("/health").json
     assert answer["gpu_busy"] is True and answer["gpu_ttl_remaining_seconds"] == server._config["gpu_ttl_minutes"] * 60
@@ -348,6 +368,7 @@ def test_health_names_the_loaded_gpu_engine_not_the_configured_one(workers: tupl
     _, client, server = workers
     server._config["gpu_engine"] = "parakeet"
     monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_ready", True)  # a live process alone is a worker that is still loading
     monkeypatch.setattr(server, "_gpu_engine", "whisper")
     assert client.get("/health").json["gpu_engine"] == "whisper"
 
@@ -357,6 +378,7 @@ def test_the_remaining_time_follows_the_rule(workers: tuple[Peer, Any, Any], mon
     server._config["gpu_ttl_minutes"] = 10
     assert server._gpu_ttl_remaining_s() is None  # no worker
     monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_ready", True)  # a live process alone is a worker that is still loading
     monkeypatch.setattr(server, "_gpu_busy", True)
     assert server._gpu_ttl_remaining_s() == 600  # the timer starts with the result
     monkeypatch.setattr(server, "_gpu_busy", False)
@@ -373,6 +395,7 @@ def test_status_lists_the_own_worker_first_under_the_machine_name(workers: tuple
     state.body = _gpu_health(gpu_loaded=False)
     assert client.get("/status").json["gpu_workers"] == []
     monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
+    monkeypatch.setattr(server, "_gpu_ready", True)  # a live process alone is a worker that is still loading
     monkeypatch.setattr(server, "_gpu_engine", "whisper")
     monkeypatch.setattr(server, "_gpu_model_name", "large-v3")
     monkeypatch.setattr(server, "_gpu_busy", True)

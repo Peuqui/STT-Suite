@@ -11,7 +11,9 @@ runtime via the Web-UI or /config endpoint.
 
 `device=auto` walks the auto list (config `auto_chain`): each entry is a device, engine and model on THIS
 machine or on another one (config `hosts`) where the same suite runs; an entry that cannot transcribe now
-(no card has room, machine off or busy) passes to the next. See remote.py.
+(no card has room, machine off or busy) passes to the next. See remote.py. An entry whose model is not loaded
+(e.g. the GPU worker ended after its idle time) is passed over for this recording when a later one is ready, and
+loaded in the background for the next one.
 
 Endpoints:
     GET  /          — Web-UI (status, model management, settings)
@@ -22,6 +24,8 @@ Endpoints:
     GET  /hosts     — The other machines of the auto list and what their suite reports
     GET  /hosts/<name>/engines, GET|POST /hosts/<name>/burn-in — that machine's model table and burn-in,
                        passed through to its suite
+    POST /warm      — Load a model on this machine without a recording (the other machine's `device=auto`
+                       asks for it, so that the next recording finds the model ready)
     POST /unload    — Unload model(s) to free memory
     GET  /config    — Get current configuration
     POST /config    — Update configuration (JSON body)
@@ -63,6 +67,7 @@ from remote import (
 from remote import health as host_health
 from remote import probe as probe_host
 from remote import transcribe as transcribe_on_host
+from remote import warm as warm_on_host
 
 app = Flask(__name__)
 
@@ -409,15 +414,21 @@ _parakeet_cpu_quality = ""
 _parakeet_cpu_lock = threading.Lock()
 
 
-def _transcribe_parakeet_cpu(wav_path: str, language: str, quality: str,
-                             return_segments: bool = False) -> dict:
-    """Parakeet on the CPU (main process, stays loaded like Whisper's)."""
+def _ensure_parakeet_cpu(quality: str) -> Any:
+    """The Parakeet CPU model of this precision (main process, stays loaded like Whisper's). Loads when nothing is
+    loaded or another precision is."""
     global _parakeet_cpu, _parakeet_cpu_quality
     with _parakeet_cpu_lock:
         if _parakeet_cpu is None or _parakeet_cpu_quality != quality:
             _parakeet_cpu = _load_parakeet(quality, "CPUExecutionProvider")
             _parakeet_cpu_quality = quality
-        model = _parakeet_cpu
+        return _parakeet_cpu
+
+
+def _transcribe_parakeet_cpu(wav_path: str, language: str, quality: str,
+                             return_segments: bool = False) -> dict:
+    """Parakeet on the CPU."""
+    model = _ensure_parakeet_cpu(quality)
     t0 = time.time()
     text, words = _parakeet_transcribe(model, wav_path, return_segments)
     elapsed = time.time() - t0
@@ -437,6 +448,9 @@ _gpu_process: multiprocessing.Process | None = None
 _gpu_request_queue: multiprocessing.Queue | None = None
 _gpu_result_queue: multiprocessing.Queue | None = None
 _gpu_busy = False  # True while a transcription job is in flight
+# The worker process exists from its start on, but only after its "ready" message does it hold the model and take
+# a job. /health and the auto list's readiness walk must not call a loading worker "loaded".
+_gpu_ready = False
 _gpu_lock = threading.Lock()
 
 # Lock file shared with the TTS-Suite (mounted into the container). Whoever chooses a card holds the lock
@@ -760,9 +774,10 @@ def _spawn_gpu_worker(selected: tuple[int, str], model_name: str, compute: str,
                       engine: str, quality: str) -> bool:
     """Start the worker process on the chosen card and wait until it is ready."""
     global _gpu_process, _gpu_request_queue, _gpu_result_queue, _gpu_device_index, _gpu_model_name, _gpu_uuid
-    global _gpu_engine, _gpu_quality, _gpu_host_pid
+    global _gpu_engine, _gpu_quality, _gpu_host_pid, _gpu_ready
     gpu_idx, gpu_uuid = selected
     pids_before = set(_card_processes(gpu_uuid))
+    _gpu_ready = False
     _gpu_device_index = gpu_idx
     _gpu_uuid = gpu_uuid
     _gpu_model_name = model_name
@@ -788,6 +803,7 @@ def _spawn_gpu_worker(selected: tuple[int, str], model_name: str, compute: str,
             _gpu_host_pid = _new_process(gpu_uuid, pids_before, "GPU worker")
             memory = _process_vram_mib(gpu_uuid, _gpu_host_pid)
             print(f"[STT] GPU worker ({engine}) ready on GPU {gpu_idx}, {memory} MiB", flush=True)
+            _gpu_ready = True
             return True
     except queue.Empty:
         print(f"[STT] GPU worker ({engine}) did not report ready in time", flush=True)
@@ -821,8 +837,9 @@ def _kill_gpu_worker(withdrawn: str = "") -> str:
     "GPU unavailable", so a request with ``device=auto`` goes on on the CPU.
     """
     global _gpu_process, _gpu_request_queue, _gpu_result_queue, _gpu_device_index, _gpu_model_name, _gpu_uuid
-    global _gpu_engine, _gpu_quality, _gpu_host_pid
+    global _gpu_engine, _gpu_quality, _gpu_host_pid, _gpu_ready
 
+    _gpu_ready = False
     if _gpu_process is not None:
         print(f"[STT] Ending GPU worker (PID {_gpu_process.pid}, GPU {_gpu_device_index})", flush=True)
         still_running = _end_worker(_gpu_process, "GPU worker")
@@ -885,7 +902,7 @@ def _rearm_gpu_ttl():
         _gpu_ttl_timer.cancel()
         _gpu_ttl_timer = None
     ttl = _config["gpu_ttl_minutes"]
-    if ttl <= 0 or _gpu_busy or _gpu_process is None or not _gpu_process.is_alive():
+    if ttl <= 0 or _gpu_busy or not _gpu_worker_alive():
         return
     remaining = ttl * 60 - (time.time() - _last_gpu_request)
     if remaining <= 0:
@@ -920,32 +937,53 @@ def _model_name(engine: str, model: str, quality: str) -> str:
     return f"parakeet-{quality}" if engine == "parakeet" else model
 
 
+def _gpu_worker_alive() -> bool:
+    """The worker process exists (it may still be loading its model: _gpu_ready says whether it takes a job)."""
+    return _gpu_process is not None and _gpu_process.is_alive()
+
+
+def _ensure_gpu_worker(engine: str, model: str, quality: str, measuring: bool) -> None:
+    """Bring exactly this model into the GPU worker: nothing to do when it holds it, a swap when it holds another
+    one, a start when there is none. :class:`GpuUnavailable` when that is not possible now. The caller holds
+    `_gpu_lock`: a transcription puts its job in the queue under the same hold, so nobody ends or swaps the worker
+    in between, and a warm-up (_warm_gpu) is subject to the same rules as a load for a recording."""
+    if _burn_in["running"] and not measuring:
+        raise GpuUnavailable("a burn-in is measuring on the GPU")
+    alive = _gpu_worker_alive()
+    wanted = _model_name(engine, model, quality)
+    if (not alive or (_gpu_engine, _gpu_model_name) != (engine, wanted)) and (refusal := _loading_refusal()):
+        raise GpuUnavailable(refusal)  # decided before a loaded model is let go
+    # The worker holds one model; another one means a swap — unless a job is still
+    # running on it, then this request is refused like one without room.
+    if alive and (_gpu_engine, _gpu_model_name) != (engine, wanted):
+        if _gpu_busy:
+            raise GpuUnavailable(f"the GPU is busy with {_gpu_model_name}")
+        if not measuring and (refusal := _room_after_release(_vram_needed_mib(engine, model, quality))):
+            raise GpuUnavailable(refusal)  # decided before the loaded model is let go
+        if still_running := _kill_gpu_worker():
+            raise GpuUnavailable(still_running)
+        alive = False
+    if not alive:
+        refusal = _start_gpu_worker(engine, model, quality, check_fit=not measuring)
+        if refusal is not None:
+            raise GpuUnavailable(refusal)
+
+
+def _warm_gpu(engine: str, model: str, quality: str) -> None:
+    """Load this model into the GPU worker without a recording, so that the next one finds it there. The idle
+    timer starts like after a result: a model warmed for nothing leaves again after the TTL."""
+    with _gpu_lock:
+        _ensure_gpu_worker(engine, model, quality, measuring=False)
+    _reset_gpu_ttl()
+
+
 def _transcribe_gpu(audio_path: str, language: str, return_segments: bool,
                     engine: str, model: str, quality: str, measuring: bool = False) -> dict:
     """Transcribe with exactly this model in the GPU child process. :class:`GpuUnavailable`
     when it cannot be loaded now; the caller decides what that means."""
     global _gpu_busy
-    if _burn_in["running"] and not measuring:
-        raise GpuUnavailable("a burn-in is measuring on the GPU")
     with _gpu_lock:
-        alive = _gpu_process is not None and _gpu_process.is_alive()
-        wanted = _model_name(engine, model, quality)
-        if (not alive or (_gpu_engine, _gpu_model_name) != (engine, wanted)) and (refusal := _loading_refusal()):
-            raise GpuUnavailable(refusal)  # decided before a loaded model is let go
-        # The worker holds one model; another one means a swap — unless a job is still
-        # running on it, then this request is refused like one without room.
-        if alive and (_gpu_engine, _gpu_model_name) != (engine, wanted):
-            if _gpu_busy:
-                raise GpuUnavailable(f"the GPU is busy with {_gpu_model_name}")
-            if not measuring and (refusal := _room_after_release(_vram_needed_mib(engine, model, quality))):
-                raise GpuUnavailable(refusal)  # decided before the loaded model is let go
-            if still_running := _kill_gpu_worker():
-                raise GpuUnavailable(still_running)
-            alive = False
-        if not alive:
-            refusal = _start_gpu_worker(engine, model, quality, check_fit=not measuring)
-            if refusal is not None:
-                raise GpuUnavailable(refusal)
+        _ensure_gpu_worker(engine, model, quality, measuring)
 
         # Send job
         _gpu_busy = True
@@ -1514,15 +1552,17 @@ def ui(filename: str):
 # ── API Endpoints ────────────────────────────────────────────
 
 def _loaded() -> dict:
-    """What is in memory per device: engine and model name ("parakeet-fp32", "large-v3"), or None."""
-    gpu_alive = _gpu_process is not None and _gpu_process.is_alive()
+    """What is in memory per device: engine and model name ("parakeet-fp32", "large-v3"), or None. The GPU only
+    counts once its worker is ready: "loaded" means "takes a recording now" (a loading worker still holds its card,
+    see /gpu/holders)."""
+    gpu_ready = _gpu_ready and _gpu_worker_alive()
     if _parakeet_cpu is not None:
         cpu = {"engine": "parakeet", "model": f"parakeet-{_parakeet_cpu_quality}"}
     elif _model_cpu is not None:
         cpu = {"engine": "whisper", "model": _cpu_model_name}
     else:
         cpu = None
-    gpu = {"engine": _gpu_engine, "model": _gpu_model_name} if gpu_alive else None
+    gpu = {"engine": _gpu_engine, "model": _gpu_model_name} if gpu_ready else None
     return {"cpu": cpu, "gpu": gpu}
 
 
@@ -1632,14 +1672,21 @@ def _host_named(name: str) -> Host:
     return Host(**next(host for host in _config["hosts"] if host["name"] == name))
 
 
-def _remote_fields(candidate: dict, job: Job) -> dict[str, str]:
-    """The form the suite on the other machine gets: this entry's device, engine and model, and the wish
-    for speaker labels, which that suite then fulfils itself."""
-    fields = {"device": candidate["device"], "engine": candidate["engine"], "language": job.language}
+def _engine_fields(candidate: dict) -> dict[str, str]:
+    """What names this entry to the suite on the other machine (/transcribe and /warm take the same fields):
+    its device, engine and model, the model being a Whisper size or a Parakeet precision."""
+    fields = {"device": candidate["device"], "engine": candidate["engine"]}
     if candidate["engine"] == "parakeet":
         fields["quality"] = candidate["quality"]
     else:
         fields["model"] = candidate["model"]
+    return fields
+
+
+def _remote_fields(candidate: dict, job: Job) -> dict[str, str]:
+    """The form the suite on the other machine gets: this entry's device, engine and model, and the wish
+    for speaker labels, which that suite then fulfils itself."""
+    fields = _engine_fields(candidate) | {"language": job.language}
     if job.diarize:
         fields |= {"diarize": "1", "num_speakers": str(job.num_speakers)}
     return fields
@@ -1680,13 +1727,123 @@ def _run_candidate(candidate: dict, job: Job) -> dict:
     return result
 
 
+class NotLoaded(CandidateUnavailable):
+    """This entry's model is not in memory: a recording would wait for the load. Only the readiness walk of
+    `device=auto` raises it, so that the recording goes to an entry that is ready (_skip_unloaded)."""
+
+
+def _is_loaded_here(candidate: dict) -> bool:
+    """Whether this machine holds the candidate's model now. Takes no lock: a warm-up may hold the GPU's for the
+    seconds a load takes, and a wrong guess only means the walk of the plan as it was before."""
+    engine, model, quality = candidate["engine"], candidate["model"], candidate["quality"]
+    if candidate["device"] == "cuda":
+        return _loaded()["gpu"] == {"engine": engine, "model": _model_name(engine, model, quality)}
+    if engine == "parakeet":
+        return _parakeet_cpu is not None and _parakeet_cpu_quality == quality
+    return _model_cpu is not None and _cpu_model_name == model
+
+
+def _is_loaded_on_host(candidate: dict, health: dict) -> bool:
+    """Whether the other machine holds the candidate's model, by its /health (`gpu_loaded` there means ready; a
+    loaded CPU model is named by `cpu_model`, "parakeet-int8" or a Whisper size)."""
+    name = _model_name(candidate["engine"], candidate["model"], candidate["quality"])
+    if candidate["device"] == "cuda":
+        return health["gpu_loaded"] and health["gpu_engine"] == candidate["engine"] and health["gpu_model"] == name
+    return health["cpu_loaded"] and health["cpu_model"] == name
+
+
+def _require_loaded(candidate: dict, hosts_asked: dict[str, dict | RemoteUnavailable]) -> None:
+    """:class:`NotLoaded` unless the candidate's model is in memory, :class:`RemoteUnavailable` when its machine
+    does not answer. Each machine is asked once (`hosts_asked`, kept by the walk), also for its failure."""
+    if not candidate["host"]:
+        loaded = _is_loaded_here(candidate)
+    else:
+        if candidate["host"] not in hosts_asked:
+            try:
+                hosts_asked[candidate["host"]] = host_health(_host_named(candidate["host"]),
+                                                             _config["host_probe_timeout_ms"] / 1000)
+            except RemoteUnavailable as unavailable:
+                hosts_asked[candidate["host"]] = unavailable
+        answer = hosts_asked[candidate["host"]]
+        if isinstance(answer, RemoteUnavailable):
+            raise answer
+        loaded = _is_loaded_on_host(candidate, answer)
+    if not loaded:
+        raise NotLoaded("not loaded — loading in the background for the next recording")
+
+
+def _skip_unloaded(plan: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """`device=auto` should not wait for a load when an entry further down is ready (the GPU worker ended after its
+    idle time, the model of the other machine is gone). Walks the plan to the first entry whose model is in memory.
+    Returns the plan from there, the entries in front of it that are left out (with the reason: not loaded, or the
+    machine does not answer) and, of those, the ones to load in the background (_warm_for_next_recording). Without
+    a loaded entry the plan stays as it is: it loads as it goes."""
+    hosts_asked: dict[str, dict | RemoteUnavailable] = {}
+    skipped: list[dict] = []
+    cold: list[dict] = []
+    for position, candidate in enumerate(plan):
+        try:
+            _require_loaded(candidate, hosts_asked)
+        except NotLoaded as unloaded:
+            cold.append(candidate)
+            skipped.append({"tried": _label(candidate), "reason": str(unloaded)})
+        except RemoteUnavailable as unavailable:
+            skipped.append({"tried": _label(candidate), "reason": str(unavailable)})
+        else:
+            for index, entry in enumerate(skipped):
+                _log_not_possible(entry["tried"], entry["reason"], _label(plan[index + 1]))
+            return plan[position:], skipped, cold
+    return plan, [], []
+
+
+def _warm_local(candidate: dict) -> None:
+    """Load the candidate's model on this machine without a recording. :class:`CandidateUnavailable` when it
+    cannot be loaded now."""
+    engine, model, quality = candidate["engine"], candidate["model"], candidate["quality"]
+    if candidate["device"] == "cuda":
+        _warm_gpu(engine, model, quality)
+    elif engine == "parakeet":
+        _ensure_parakeet_cpu(quality)
+    else:
+        with _cpu_lock:
+            _ensure_cpu_model(model)
+
+
+def _warm_candidate(candidate: dict) -> None:
+    """Load the candidate's model, here or on its machine (whose suite loads it on `POST /warm`)."""
+    if candidate["host"]:
+        warm_on_host(_host_named(candidate["host"]), _engine_fields(candidate), _config["host_timeout_s"])
+    else:
+        _warm_local(candidate)
+
+
+def _warm_for_next_recording(candidates: list[dict]) -> None:
+    """Load the first of these entries that can be loaded now; the next recording then finds it ready. Runs in a
+    thread of its own, started by the plan, while the recording goes on with an entry that is ready."""
+    for candidate in candidates:
+        try:
+            _warm_candidate(candidate)
+        except CandidateUnavailable as unavailable:
+            print(f"[STT] {_label(candidate)} not warmed ({unavailable})", flush=True)
+        else:
+            print(f"[STT] Warmed {_label(candidate)} for the next recording", flush=True)
+            return
+
+
+def _log_not_possible(label: str, reason: str, following: str | None) -> None:
+    print(f"[STT] {label} not possible ({reason})" + (f" — next: {following}" if following else ""), flush=True)
+
+
 def _run_plan(plan: list[dict], job: Job) -> tuple[dict, list[dict], dict]:
     """Walk the plan until one candidate transcribes. Returns its result, the entries that
     could not take it (with the reason), so an answer after a fallback says what happened, and the
     candidate that did it (its `host` tells this machine from another one).
-    Raises :class:`CandidateUnavailable` when no candidate could (a single candidate, or a list
-    that does not end with the CPU)."""
-    skipped: list[dict] = []
+    Entries whose model is not loaded are left out when a later one is ready, and loaded in the background
+    meanwhile (_skip_unloaded). Raises :class:`CandidateUnavailable` when no candidate could (a single
+    candidate, or a list that does not end with the CPU)."""
+    plan, skipped, cold = _skip_unloaded(plan)
+    if cold:
+        threading.Thread(target=_warm_for_next_recording, args=(cold,), daemon=True, name="warm").start()
     remaining = list(plan)
     while remaining:
         candidate = remaining.pop(0)
@@ -1706,8 +1863,7 @@ def _run_plan(plan: list[dict], job: Job) -> tuple[dict, list[dict], dict]:
                 unreachable = [c for c in remaining if c["host"] == candidate["host"]]
                 skipped += [{"tried": _label(c), "reason": str(unavailable)} for c in unreachable]
                 remaining = [c for c in remaining if c not in unreachable]
-            following = f" — next: {_label(remaining[0])}" if remaining else ""
-            print(f"[STT] {_label(candidate)} not possible ({unavailable}){following}", flush=True)
+            _log_not_possible(_label(candidate), str(unavailable), _label(remaining[0]) if remaining else None)
     raise CandidateUnavailable("; ".join(f"{entry['tried']}: {entry['reason']}" for entry in skipped))
 
 
@@ -1766,6 +1922,40 @@ def host_burn_in_start(name: str):
     return _through_host(name, "POST", "/burn-in", body if isinstance(body, dict) else {})
 
 
+def _invalid_choice(device: str, engine: str | None, model: str | None, quality: str | None) -> str | None:
+    """What is wrong with the choice a request makes (/transcribe, /warm), None when it is valid. What a
+    request leaves out (None) is the configured value."""
+    for name, value, allowed in (("device", device, DEVICES), ("engine", engine, ENGINES),
+                                 ("model", model, AVAILABLE_MODELS), ("quality", quality, PARAKEET_QUALITIES)):
+        if value is not None and value not in allowed:
+            return f"Invalid {name}: {value}. Use one of {allowed}"
+    return None
+
+
+@app.route("/warm", methods=["POST"])
+def warm():
+    """Load a model on this machine without a recording, so that the next one finds it ready: the other
+    machine's `device=auto` asks for it when its walk of the auto list finds this model cold. JSON body:
+    {"device": "cpu" | "cuda", "engine", "model", "quality"}, the last three as for /transcribe (what is left out is
+    the configured value of the device). Answers when the model is in memory (200), 503 when it cannot be
+    loaded now (no card has room, a burn-in measures, ...)."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) - {"device", "engine", "model", "quality"}:
+        return _error(400, "bad_request", "body: {device, engine, model, quality}")
+    device, engine, model, quality = (body.get(name) for name in ("device", "engine", "model", "quality"))
+    if device not in ("cpu", "cuda"):
+        return _error(400, "bad_request", f"Invalid device: {device}. Use one of ['cpu', 'cuda']")
+    if invalid := _invalid_choice(device, engine, model, quality):
+        return _error(400, "bad_request", invalid)
+    candidate = _candidate(device, engine, model, quality)
+    _log_client("warm", device=device, engine=candidate["engine"])
+    try:
+        _warm_local(candidate)
+    except CandidateUnavailable as unavailable:
+        return _error(503, "unavailable", f"Unavailable: {unavailable}")
+    return jsonify({"loaded": _loaded()["gpu" if device == "cuda" else "cpu"]})
+
+
 @app.route("/transcribe", methods=["POST"])
 def transcribe():
     """Transcribe audio file.
@@ -1775,7 +1965,8 @@ def transcribe():
         device:       "cpu" or "cuda" (default: "cpu"): exactly the configured model of that
                       device ON THIS MACHINE, or a 503 when the GPU has no room for it. "auto":
                       the entries of the auto list from the top, on this machine or another
-                      one running this suite; the answer lists what could not take it
+                      one running this suite, starting with the first whose model is loaded (the
+                      ones before it load in the background); the answer lists what could not take it
                       (`fallback`) and names the machine that did (`host`, always a name: this machine's own or the other's).
         language:     Language code, e.g. "de", "en" (default: from config)
         diarize:      "1" to label speakers (default: off — pointless for
@@ -1805,10 +1996,8 @@ def transcribe():
     engine = request.form.get("engine") or None
     model = request.form.get("model") or None
     quality = request.form.get("quality") or None
-    for name, value, allowed in (("device", device, DEVICES), ("engine", engine, ENGINES),
-                                 ("model", model, AVAILABLE_MODELS), ("quality", quality, PARAKEET_QUALITIES)):
-        if value is not None and value not in allowed:
-            return _error(400, "bad_request", f"Invalid {name}: {value}. Use one of {allowed}")
+    if invalid := _invalid_choice(device, engine, model, quality):
+        return _error(400, "bad_request", invalid)
     if device == "auto" and (engine or model or quality):
         return _error(400, "bad_request", "engine, model and quality do not apply to device=auto: it follows the auto list")
     plan = _plan(device, engine, model, quality)
@@ -1914,7 +2103,8 @@ def _gpu_workers(loaded: dict) -> list[dict]:
 def status():
     """Detailed status including memory usage and full config."""
     loaded = _loaded()
-    gpu_alive = loaded["gpu"] is not None
+    gpu_ready = loaded["gpu"] is not None
+    gpu_holds_card = _gpu_worker_alive()  # a loading worker already holds its card
     diarize_alive = _diarize_process is not None and _diarize_process.is_alive()
     result = {
         **_config,
@@ -1923,19 +2113,19 @@ def status():
         "cpu_loaded": loaded["cpu"] is not None,
         "cpu_loaded_engine": loaded["cpu"]["engine"] if loaded["cpu"] else None,
         "cpu_loaded_model": loaded["cpu"]["model"] if loaded["cpu"] else None,
-        "gpu_loaded": gpu_alive,
-        "gpu_loaded_engine": loaded["gpu"]["engine"] if gpu_alive else None,
-        "gpu_loaded_model": loaded["gpu"]["model"] if gpu_alive else None,
+        "gpu_loaded": gpu_ready,
+        "gpu_loaded_engine": loaded["gpu"]["engine"] if gpu_ready else None,
+        "gpu_loaded_model": loaded["gpu"]["model"] if gpu_ready else None,
         "gpu_busy": _gpu_busy,
         # The GPU workers a dictation can run on (this machine's first, host == machine), so that a program
         # shows its GPU sign also when the card is on another machine; gpu_loaded etc. stay this machine's own.
         "gpu_workers": _gpu_workers(loaded),
         "gpu_device_index": _gpu_device_index,
-        "gpu_worker_pid": _gpu_process.pid if gpu_alive else None,
+        "gpu_worker_pid": _gpu_process.pid if gpu_holds_card else None,
         # Which card holds what, by UUID (indices differ between machines and containers), and what the
         # worker holds there now. GPU-Orc reads these to free cards without guessing.
-        "gpu_uuid": _gpu_uuid if gpu_alive else None,
-        "gpu_memory_mib": _process_vram_mib(_gpu_uuid, _gpu_host_pid) if gpu_alive else None,
+        "gpu_uuid": _gpu_uuid if gpu_holds_card else None,
+        "gpu_memory_mib": _process_vram_mib(_gpu_uuid, _gpu_host_pid) if gpu_holds_card else None,
         "diarize_loaded": diarize_alive,
         "diarize_gpu_uuid": _diarize_uuid if diarize_alive else None,
         # SSOT for clients building a dropdown (AIfred STT tab, the web page).
@@ -2035,7 +2225,7 @@ def gpu_holders():
     """The GPU workers that run, with the card each was started on (from its configuration, always
     known), the memory each holds there now (CUDA context included), and whether it works right now."""
     holders = []
-    if _gpu_process is not None and _gpu_process.is_alive():
+    if _gpu_worker_alive():
         holders.append({"item": "gpu-worker", "gpu_uuids": [_gpu_uuid],
                         "memory_mib": _memory_by_card(_gpu_uuid, _gpu_host_pid), "busy": _gpu_busy})
     if _diarize_process is not None and _diarize_process.is_alive():
