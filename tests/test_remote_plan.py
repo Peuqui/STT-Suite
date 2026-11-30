@@ -844,3 +844,56 @@ def test_warm_needs_the_token_from_another_machine(client: Any, monkeypatch: pyt
     assert warm_request(client, body, environ_base=elsewhere).status_code == 401
     assert warm_request(client, body, environ_base=elsewhere, headers={"X-STT-Suite-Token": "wrong"}).status_code == 401
     assert warm_request(client, body, environ_base=elsewhere, headers={"X-STT-Suite-Token": "s3cret"}).status_code == 200
+
+
+# ---- speech_span: where the speech lies in the recording ----------------------------------
+
+
+def test_the_speech_span_is_first_start_and_last_end_rounded() -> None:
+    assert server._speech_span([(0.4321, 1.0, "a"), (1.2, 2.3456, "b")]) == (0.43, 2.35)
+    assert server._speech_span([]) == (None, None)
+
+
+def test_the_speech_span_wish_goes_to_the_host_only_when_set() -> None:
+    candidate = server._chain_candidate(entry("Aragon", "cpu"))
+    wished = server.Job("a.wav", "a.wav", "de", diarize=False, num_speakers=0, speech_span=True)
+    plain = server.Job("a.wav", "a.wav", "de", diarize=False, num_speakers=0)
+    assert server._remote_fields(candidate, wished)["speech_span"] == "1"
+    assert "speech_span" not in server._remote_fields(candidate, plain)
+
+
+def test_a_local_answer_carries_the_speech_span_and_no_segments(client: Any, calls: Calls) -> None:
+    answer = post(client, [entry(None, "cpu")], speech_span="1")
+    assert answer.json["speech_start"] == 0.0 and answer.json["speech_end"] == 1.0
+    assert "segments" not in answer.json
+
+
+def test_without_the_wish_the_answer_has_no_speech_span(client: Any, calls: Calls) -> None:
+    answer = post(client, [entry(None, "cpu")])
+    assert "speech_start" not in answer.json and "speech_end" not in answer.json and "segments" not in answer.json
+
+
+def test_no_recognised_word_gives_a_null_span(client: Any, calls: Calls, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "_transcribe_parakeet_cpu", lambda *args: {"text": "", "time": 0.1, "segments": []})
+    answer = post(client, [entry(None, "cpu")], speech_span="1")
+    assert answer.json["speech_start"] is None and answer.json["speech_end"] is None
+
+
+def test_the_speech_span_of_a_host_answer_is_taken_over(client: Any, calls: Calls, host_answers: Any) -> None:
+    host_answers(answer={"text": "x", "speech_start": 1.5, "speech_end": 2.5})
+    answer = post(client, [entry("Aragon", "cpu")], speech_span="1")
+    assert calls.sent[0]["speech_span"] == "1"
+    assert (answer.json["speech_start"], answer.json["speech_end"]) == (1.5, 2.5)
+
+
+def test_segments_are_requested_for_the_speech_span_alone(client: Any, calls: Calls, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[bool] = []
+
+    def parakeet(path: str, language: str, quality: str, segments: bool) -> dict[str, Any]:
+        asked.append(segments)
+        return {"text": "x", "time": 0.1, "segments": [(0.0, 1.0, "x")]}
+
+    monkeypatch.setattr(server, "_transcribe_parakeet_cpu", parakeet)
+    post(client, [entry(None, "cpu")])
+    post(client, [entry(None, "cpu")], speech_span="1")
+    assert asked == [False, True]

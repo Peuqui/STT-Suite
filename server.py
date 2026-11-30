@@ -1409,8 +1409,14 @@ class Job:
     language: str
     diarize: bool
     num_speakers: int
+    speech_span: bool = False
     diarize_queued: bool = False
     diarize_tried: bool = False
+
+    @property
+    def wants_segments(self) -> bool:
+        """Whether the engine must return the word times: for the speaker labels and for the speech span."""
+        return self.diarize_queued or self.speech_span
 
     def start_diarization(self) -> None:
         """Queue the local diarization, at most once: only when the plan reaches a candidate on this machine,
@@ -1427,6 +1433,13 @@ class Job:
             self.diarize_queued = False
         if not self.diarize_queued:
             print("[Diarize] Could not start — returning plain transcript", flush=True)
+
+
+def _speech_span(segments: list) -> tuple[float | None, float | None]:
+    """Where the speech lies in the recording: start of the first and end of the last word, in seconds."""
+    if not segments:
+        return None, None
+    return round(min(start for start, _, _ in segments), 2), round(max(end for _, end, _ in segments), 2)
 
 
 def _host_named(name: str) -> Host:
@@ -1446,10 +1459,12 @@ def _engine_fields(candidate: dict) -> dict[str, str]:
 
 def _remote_fields(candidate: dict, job: Job) -> dict[str, str]:
     """The form the suite on the other machine gets: this entry's device, engine and model, and the wish
-    for speaker labels, which that suite then fulfils itself."""
+    for speaker labels and for the speech span, which that suite then fulfils itself."""
     fields = _engine_fields(candidate) | {"language": job.language}
     if job.diarize:
         fields |= {"diarize": "1", "num_speakers": str(job.num_speakers)}
+    if job.speech_span:
+        fields["speech_span"] = "1"
     return fields
 
 
@@ -1472,11 +1487,11 @@ def _run_candidate(candidate: dict, job: Job) -> dict:
     job.start_diarization()
     engine, model, quality = candidate["engine"], candidate["model"], candidate["quality"]
     if candidate["device"] == "cuda":
-        result = _transcribe_gpu(job.work_path, job.language, job.diarize_queued, engine, model, quality)
+        result = _transcribe_gpu(job.work_path, job.language, job.wants_segments, engine, model, quality)
     elif engine == "parakeet":
-        result = _transcribe_parakeet_cpu(job.work_path, job.language, quality, job.diarize_queued)
+        result = _transcribe_parakeet_cpu(job.work_path, job.language, quality, job.wants_segments)
     else:
-        result = _transcribe_cpu(job.work_path, job.language, job.diarize_queued, model)
+        result = _transcribe_cpu(job.work_path, job.language, job.wants_segments, model)
     if "error" not in result:
         # The answer names what really transcribed.
         result["device"] = candidate["device"]
@@ -1733,6 +1748,9 @@ def transcribe():
         diarize:      "1" to label speakers (default: off — pointless for
                       short voice commands, only worth it for interviews)
         num_speakers: Optional hint if the speaker count is known
+        speech_span:  "1" to get `speech_start` and `speech_end` in the answer: seconds from the start
+                      of the recording to the first word's beginning and the last word's end
+                      (both null when no word was recognised)
         engine:       "whisper" or "parakeet" (default: the engine configured for the device)
         model:        Whisper only — a size from `available_models` for this request
                       (default: cpu_model / gpu_model, by device)
@@ -1746,6 +1764,7 @@ def transcribe():
     device = request.form.get("device", "cpu")
     language = request.form.get("language", _config["language"])
     diarize = request.form.get("diarize", "0") in ("1", "true", "True")
+    speech_span = request.form.get("speech_span", "0") in ("1", "true", "True")
     try:
         num_speakers = int(request.form.get("num_speakers", "0"))
     except ValueError:
@@ -1787,7 +1806,8 @@ def transcribe():
 
         # The local diarization is queued by the plan right before the first local candidate runs (so it
         # runs on its own card while that one transcribes, and not at all when another machine does it).
-        job = Job(upload_path=tmp_path, work_path=work_path, language=language, diarize=diarize, num_speakers=num_speakers)
+        job = Job(upload_path=tmp_path, work_path=work_path, language=language, diarize=diarize, num_speakers=num_speakers,
+                  speech_span=speech_span)
         try:
             result, skipped, done_by = _run_plan(plan, job)
         except CandidateUnavailable as unavailable:
@@ -1805,7 +1825,9 @@ def transcribe():
             # before the plan came to it, is of no use.
             if job.diarize_queued:
                 _diarize_collect(timeout=10)
-        elif job.diarize_queued:
+        elif job.speech_span:
+            result["speech_start"], result["speech_end"] = _speech_span(result["segments"])
+        if not done_by["host"] and job.diarize_queued:
             dia = _diarize_collect(timeout=_GPU_RESULT_TIMEOUT_S)
             segments = result.pop("segments", None)
             if dia and "turns" in dia and segments:

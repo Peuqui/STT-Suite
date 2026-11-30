@@ -109,6 +109,7 @@ Verliert der Container die GPU, die er beim Start erreichte (etwa nachdem Window
 | `language` | Sprachcode wie `de` oder `en`; Standard aus der Konfiguration |
 | `diarize` | `1`, um Sprecher zu kennzeichnen (Standard: aus) |
 | `num_speakers` | Optionaler Hinweis, wenn die Sprecherzahl bekannt ist |
+| `speech_span` | `1`, um `speech_start` und `speech_end` in der Antwort zu erhalten: Sekunden ab Beginn der Aufnahme bis zum Anfang des ersten und zum Ende des letzten erkannten Worts (beide `null`, wenn kein Wort erkannt wurde); Standard: aus |
 | `engine` | `whisper` oder `parakeet`; Standard die für das Gerät eingestellte Engine (`cpu_engine`, `gpu_engine`) |
 | `model` | nur Whisper: eine Größe wie `medium`; Standard `cpu_model` bzw. `gpu_model`, je nach Gerät |
 | `quality` | nur Parakeet: `fp32` oder `int8`; Standard `cpu_quality` bzw. `gpu_quality`, je nach Gerät |
@@ -239,7 +240,7 @@ Rechner ein großes Modell den Grafikspeicher belegt). Die Einstellung `hosts` f
 und übernimmt die Antwort (Grenze `host_timeout_s`). Vorher fragt der Gang durch die Automatik-Liste jeden Rechner, den er erreicht, einmal per `GET /health`, ob das Modell des Eintrags dort geladen ist (siehe `device=auto` oben); bei einem Rechner, der nicht antwortet, werden alle seine Einträge übergangen und keiner davon vorgeladen; ein dort nicht geladenes Modell lädt `POST /warm` im Hintergrund (Wartezeit `host_timeout_s`). Ist der Rechner aus, antwortet er nicht rechtzeitig oder mit etwas anderem
 als `200`, geht die Liste mit dem nächsten Eintrag weiter. Ein Rechner, der auf `GET /health` gar nicht antwortet, wird in
 derselben Anfrage nicht noch einmal gefragt: Seine übrigen Einträge fallen mit weg (einer, der antwortet, aber ablehnt, etwa mit
-`503` bei voller Karte, behält sie). Die Sprechertrennung (`diarize=1`) macht der Rechner, der transkribiert.
+`503` bei voller Karte, behält sie). Die Sprechertrennung (`diarize=1`) und die Sprechspanne (`speech_span=1`) macht der Rechner, der transkribiert.
 `device=cuda` und `device=cpu` meinen immer diesen Rechner. Auf der Webseite: Reiter Konfiguration, Abschnitt „Rechner“ (Name, Adresse, Token-Datei als Pfad im Container, die zwei Wartezeiten) und in der Automatik-Liste je Eintrag die Auswahl des Rechners; benutzt ein Eintrag einen Rechner, der oben fehlt, ist er markiert und Speichern ausgegraut. Reiter Engines: je Rechner ein gleich gebauter Abschnitt („Dieser Rechner“, dann die Namen aus `hosts`) mit erreichbar oder nicht (mit Grund und Adresse, `GET /hosts`, im selben Takt wie der Rest), dem Fortschritt eines Burn-ins und der Modelltabelle (Engine, Modell, Zustand, Bedarf, Quelle, Knöpfe); die Messung läuft auf dem jeweiligen Rechner. „Freigeben“ und „Alle freigeben“ gibt es nur im Abschnitt dieses Rechners; die Modelle eines anderen gibt dessen GPU-Orc frei. Ein Burn-in je Rechner genügt, nicht je Karte: Parakeet fp32 belegte gemessen 3720 MiB auf der 3090 Ti und 3714 MiB auf dem Mini. Reiter Probe: die Antwort nennt den Rechner und listet den Rückfall. Hintergrund und Plan: [docs/PLAN-ANDERE-RECHNER.de.md](docs/PLAN-ANDERE-RECHNER.de.md).
 
 ## Fehlersuche

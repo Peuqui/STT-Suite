@@ -108,6 +108,7 @@ If the container loses the GPU it reached at its start (for example after Window
 | `language` | Language code such as `de` or `en`; default from the configuration |
 | `diarize` | `1` to label speakers (default off) |
 | `num_speakers` | Optional hint when the number of speakers is known |
+| `speech_span` | `1` to get `speech_start` and `speech_end` in the answer: seconds from the start of the recording to the beginning of the first and the end of the last recognised word (both `null` when no word was recognised); default off |
 | `engine` | `whisper` or `parakeet`; default the engine configured for the device (`cpu_engine`, `gpu_engine`) |
 | `model` | Whisper only: a size such as `medium`; default `cpu_model` or `gpu_model`, by device |
 | `quality` | Parakeet only: `fp32` or `int8`; default `cpu_quality` or `gpu_quality`, by device |
@@ -235,7 +236,7 @@ this machine's graphics memory). The setting `hosts` lists them: `[{"name": "Ara
 recording to `POST /transcribe` with the entry's `device`, `engine` and `model`, and takes the answer over (limit
 `host_timeout_s`). Before that, the walk of the auto list asks every machine it reaches for `GET /health` once to see whether the entry's model is loaded there (see `device=auto` above); a machine that does not answer has all its entries passed over and none of them warmed, and a model that is not loaded there is loaded by `POST /warm` in the background (wait `host_timeout_s`). If the machine is off, does not answer in time or answers with anything but `200`, the list goes on with
 the next entry. A machine that does not answer `GET /health` at all is not asked again within the same request: its other
-entries are passed over too (one that answers but refuses, such as a `503` for a full card, keeps them). Speaker labels (`diarize=1`) are made by the machine that transcribes. `device=cuda` and `device=cpu`
+entries are passed over too (one that answers but refuses, such as a `503` for a full card, keeps them). Speaker labels (`diarize=1`) and the speech span (`speech_span=1`) are made by the machine that transcribes. `device=cuda` and `device=cpu`
 always mean this machine. On the web page: tab Configuration, section "Machines" (name, address, token file as a path inside
 the container, the two waits) and in the automatic list a choice of machine per entry; an entry using a machine missing above is
 marked and Save is greyed out. Tab Engines: one section per machine, all built alike ("This machine", then the names from `hosts`) with reachable or not (with the reason and the address; `GET /hosts`, refreshed with the rest), the progress of a burn-in and the model table (engine, model, state, need, source, buttons); the measurement runs on that machine. "Release" and "Release all" exist only in this machine's section; another machine's models are released by its GPU-Orc. One burn-in per machine is enough, not one per card: Parakeet fp32 measured 3720 MiB on the 3090 Ti and 3714 MiB on the Mini. Tab Test: the answer names the machine and lists the fallback. Background and plan, in German: [docs/PLAN-ANDERE-RECHNER.de.md](docs/PLAN-ANDERE-RECHNER.de.md).
