@@ -11,20 +11,22 @@ import render_badge_icons
 import sync_ui
 
 PIECES = sync_ui.pieces_of(sync_ui.load_list())
-BADGE, SPEAKER = PIECES["badge"], PIECES["speaker"]
+BADGE, SPEAKER, JOG = PIECES["badge"], PIECES["speaker"], PIECES["jog"]
 KEYS_PER_KIND = {
     "source": {"kind", "uses"},
     "vue": {"kind", "uses", "css", "component"},
     "html": {"kind", "uses", "css", "page"},
+    "copy": {"kind", "uses", "target"},
 }
 RASTER_KEYS = {"raster", "raster_stamp", "overview"}
 
 
-def test_the_pieces_are_the_two_source_folders() -> None:
-    assert set(PIECES) == {"badge", "speaker"}
+def test_the_pieces_are_the_three_source_folders() -> None:
+    assert set(PIECES) == {"badge", "speaker", "jog"}
+    assert JOG.label == "Agent-Orc/frontend/src/jog/" and JOG.suite == "Agent-Orc"
     assert BADGE.label == "STT-Suite/ui/badge/" and BADGE.suite == "STT-Suite"
     assert SPEAKER.label == "TTS-Suite/src/tts_suite/service/ui/speaker/" and SPEAKER.suite == "TTS-Suite"
-    assert set(sync_ui.COMPONENTS) == set(PIECES)
+    assert set(sync_ui.COMPONENTS) == {"badge", "speaker"}
 
 
 def test_the_badge_component_keeps_the_phase_on_the_svg_root() -> None:
@@ -56,6 +58,30 @@ def test_a_component_refuses_a_source_without_what_it_needs(tmp_path: Path) -> N
         sync_ui.badge_component(sync_ui.Piece("badge", tmp_path, "X/badge/"), "./badge.css")
     with pytest.raises(ValueError, match="speaker svg files"):
         sync_ui.speaker_component(sync_ui.Piece("speaker", tmp_path, "X/speaker/"), "./speaker.css")
+
+
+def test_a_copied_file_is_the_source_word_for_word_under_the_note(tmp_path: Path) -> None:
+    (tmp_path / "useJog.ts").write_text("export const A = 1\n", encoding="utf-8")
+    piece = sync_ui.Piece("jog", tmp_path, "Agent-Orc/frontend/src/jog/")
+    assert sync_ui.copied_file(piece, "useJog.ts") == (
+        "// generiert von STT-Suite/scripts/sync_ui.py aus Agent-Orc/frontend/src/jog/ — nicht von Hand ändern\nexport const A = 1\n"
+    )
+
+
+def test_a_copied_file_of_an_unknown_type_is_an_error(tmp_path: Path) -> None:
+    (tmp_path / "x.css").write_text("a {}", encoding="utf-8")
+    with pytest.raises(ValueError, match="no comment form"):
+        sync_ui.copied_file(sync_ui.Piece("jog", tmp_path, "X/jog/"), "x.css")
+
+
+def test_the_kind_copy_gives_every_source_file_to_the_target_folder(tmp_path: Path) -> None:
+    (tmp_path / "a.ts").write_text("a\n", encoding="utf-8")
+    (tmp_path / "b.ts").write_text("b\n", encoding="utf-8")
+    piece = sync_ui.Piece("jog", tmp_path, "X/jog/")
+    program = {"name": "P", "repo": "P"}
+    copies = sync_ui.copies_for(program, piece, {"kind": "copy", "target": "frontend/lib/jog", "uses": "-"})
+    assert [copy.path for copy in copies] == [sync_ui.REPOS / "P/frontend/lib/jog/a.ts", sync_ui.REPOS / "P/frontend/lib/jog/b.ts"]
+    assert copies[1].content.endswith("\nb\n") and copies[1].content.startswith("// generiert von ")
 
 
 def test_html_page_replaces_only_the_marked_part() -> None:

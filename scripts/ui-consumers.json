@@ -1,8 +1,9 @@
 {
-  "_comment": "The one list of the shared pieces of the user interface (the dictation button, the speaker button): who shows them, where their copies go, and who else uses the suites. scripts/sync_ui.py reads it; a program that takes speech in or reads aloud comes in here, and a copy that is not in it never gets the piece. Paths are relative to the folder that holds the repos next to this one.",
+  "_comment": "The one list of the shared pieces of the user interface (the dictation button, the speaker button, the mechanics of the jog scroller): who shows them, where their copies go, and who else uses the suites. scripts/sync_ui.py reads it; a program that takes speech in or reads aloud comes in here, and a copy that is not in it never gets the piece. Paths are relative to the folder that holds the repos next to this one.",
   "sources": {
     "badge": { "folder": "STT-Suite/ui/badge" },
-    "speaker": { "folder": "TTS-Suite/src/tts_suite/service/ui/speaker" }
+    "speaker": { "folder": "TTS-Suite/src/tts_suite/service/ui/speaker" },
+    "jog": { "folder": "Agent-Orc/frontend/src/jog" }
   },
   "programs": [
     {
@@ -37,6 +38,11 @@
         "css": "frontend/src/assets/speaker/speaker.css",
         "component": "frontend/src/components/TtsIcon.vue",
         "uses": "App.vue, AudioView.vue, ChatView.vue, MessageBubble.vue (playing)"
+      },
+      "jog": {
+        "kind": "copy",
+        "target": "frontend/src/lib/jog",
+        "uses": "frontend/src/components/JogScroller.vue (the chat's scroll strip)"
       }
     },
     {
@@ -54,6 +60,10 @@
         "css": "frontend/src/assets/speaker/speaker.css",
         "component": "frontend/src/components/SpeakerIcon.vue",
         "uses": "WorkspaceView.vue, AnswersFeed.vue (playing, from)"
+      },
+      "jog": {
+        "kind": "source",
+        "uses": "components/JogScroller.vue (the look and the arrows), used by AnswersFeed.vue and TerminalView.vue"
       }
     },
     {
