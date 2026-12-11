@@ -1,6 +1,7 @@
 """The idle timers and the result timeouts of the two workers: a worker that works is never ended by its idle timer,
 and a job nobody waits for any more cannot hand its result to the next one."""
 import queue
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -75,7 +76,7 @@ def test_the_idle_timer_ends_an_idle_gpu_worker(gpu_worker: _Process, instant_ti
 
 def test_a_shorter_idle_time_ends_an_idle_gpu_worker_through_its_timer(
         gpu_worker: _Process, instant_timers: Callable[[], None], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(server, "_last_gpu_request", 0.0)  # idle for longer than any idle time
+    monkeypatch.setattr(server, "_last_gpu_request", time.monotonic() - 10**6)  # idle for longer than any idle time
     server._rearm_gpu_ttl()
     instant_timers()
     assert not gpu_worker.alive

@@ -91,10 +91,10 @@ def test_the_health_question_gives_up_at_its_short_limit_on_a_machine_that_does_
     with socket.socket() as silent:  # listens, but never accepts or answers
         silent.bind(("127.0.0.1", 0))
         silent.listen(1)
-        started = time.time()
+        started = time.monotonic()
         with pytest.raises(remote.HostUnreachable, match="Aragon unreachable"):
             remote.health(make_host(f"http://127.0.0.1:{silent.getsockname()[1]}", tmp_path), 0.3)
-        assert time.time() - started < 2
+        assert time.monotonic() - started < 2
 
 
 def test_the_health_question_refused_with_a_status_is_unavailable(peer: tuple[Peer, str], tmp_path: Path) -> None:
@@ -382,9 +382,9 @@ def test_the_remaining_time_follows_the_rule(workers: tuple[Peer, Any, Any], mon
     monkeypatch.setattr(server, "_gpu_busy", lambda: True)
     assert server._gpu_ttl_remaining_s() == 600  # the timer starts with the result
     monkeypatch.setattr(server, "_gpu_busy", lambda: False)
-    monkeypatch.setattr(server, "_last_gpu_request", time.time() - 100)
+    monkeypatch.setattr(server, "_last_gpu_request", time.monotonic() - 100)
     assert server._gpu_ttl_remaining_s() == 500
-    monkeypatch.setattr(server, "_last_gpu_request", time.time() - 10_000)
+    monkeypatch.setattr(server, "_last_gpu_request", time.monotonic() - 10_000)
     assert server._gpu_ttl_remaining_s() == 0
     server._config["gpu_ttl_minutes"] = 0
     assert server._gpu_ttl_remaining_s() is None  # never expires
@@ -439,7 +439,7 @@ def test_status_tells_the_remaining_idle_time_as_health_does(workers: tuple[Peer
     # One rule for both: a job in flight holds the whole idle time, no worker means null.
     _, client, server = workers
     server._config["gpu_ttl_minutes"] = 10
-    monkeypatch.setattr(server, "_last_gpu_request", time.time() - 10_000)
+    monkeypatch.setattr(server, "_last_gpu_request", time.monotonic() - 10_000)
     assert client.get("/status").json["gpu_ttl_remaining_seconds"] is None
     monkeypatch.setattr(server, "_gpu_process", _LiveProcess())
     monkeypatch.setattr(server, "_gpu_ready", True)

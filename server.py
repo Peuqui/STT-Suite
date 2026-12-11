@@ -286,11 +286,11 @@ def _load_cpu_model(model_name: str):
     from faster_whisper import WhisperModel
 
     compute = _config["cpu_compute"]
-    t0 = time.time()
+    t0 = time.monotonic()
     print(f"[STT] Loading model '{model_name}' on cpu ({compute})...", flush=True)
     _model_cpu = WhisperModel(model_name, device="cpu", compute_type=compute)
     _cpu_model_name = model_name
-    print(f"[STT] Model loaded on cpu in {time.time() - t0:.1f}s", flush=True)
+    print(f"[STT] Model loaded on cpu in {time.monotonic() - t0:.1f}s", flush=True)
 
 
 def _ensure_cpu_model(model_name: str) -> Any:
@@ -761,7 +761,7 @@ def _end_idle_gpu_worker() -> None:
 def _reset_gpu_ttl():
     """Reset the GPU auto-kill timer."""
     global _last_gpu_request
-    _last_gpu_request = time.time()
+    _last_gpu_request = time.monotonic()
     ttl = _config["gpu_ttl_minutes"]
     if ttl > 0:
         _arm_gpu_ttl(ttl * 60)
@@ -775,7 +775,7 @@ def _gpu_ttl_remaining_s() -> float | None:
         return None
     if _gpu_busy():
         return ttl_seconds
-    return max(0, round(ttl_seconds - (time.time() - _last_gpu_request)))
+    return max(0, round(ttl_seconds - (time.monotonic() - _last_gpu_request)))
 
 
 def _rearm_gpu_ttl():
@@ -790,7 +790,7 @@ def _rearm_gpu_ttl():
     if ttl <= 0 or _gpu_busy() or not _gpu_worker_alive():
         return
     # Through the timer also when the time is up already: it ends the worker under the lock and leaves a job alone.
-    _arm_gpu_ttl(max(0.0, ttl * 60 - (time.time() - _last_gpu_request)))
+    _arm_gpu_ttl(max(0.0, ttl * 60 - (time.monotonic() - _last_gpu_request)))
 
 
 class GpuUnavailable(CandidateUnavailable):
@@ -903,7 +903,7 @@ def _decode_to_wav16k(src_path: str) -> str:
     loudly — the engines can still decode it themselves).
     """
     wav_path = f"{src_path}.16k.wav"
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
         proc = subprocess.run(
             ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", src_path,
@@ -913,7 +913,7 @@ def _decode_to_wav16k(src_path: str) -> str:
         if proc.returncode == 0 and Path(wav_path).exists():
             size_mb = Path(wav_path).stat().st_size / 1024 / 1024
             print(f"[STT] Decoded once to 16 kHz mono WAV "
-                  f"({size_mb:.0f} MB, {time.time() - t0:.1f}s) — shared by both engines",
+                  f"({size_mb:.0f} MB, {time.monotonic() - t0:.1f}s) — shared by both engines",
                   flush=True)
             return wav_path
         print(f"[STT] ffmpeg pre-decode FAILED (rc={proc.returncode}): "
@@ -1538,9 +1538,9 @@ def _run_on_host(candidate: dict, job: Job) -> dict:
     host = _host_named(candidate["host"])
     _ask_host(host.name, job.hosts_asked)  # a machine that is off is known from its short limit, not the long one below
     print(f"[STT] Handing over to {host.name}: {_label(candidate)}", flush=True)
-    started = time.time()
+    started = time.monotonic()
     result = transcribe_on_host(host, job.upload_path, _remote_fields(candidate, job), _config["host_timeout_s"])
-    print(f"[STT] {host.name} transcribed in {time.time() - started:.2f}s", flush=True)
+    print(f"[STT] {host.name} transcribed in {time.monotonic() - started:.2f}s", flush=True)
     return result
 
 
@@ -2006,7 +2006,7 @@ def status():
     }
 
     if _last_gpu_request > 0:
-        result["gpu_idle_seconds"] = round(time.time() - _last_gpu_request, 0)
+        result["gpu_idle_seconds"] = round(time.monotonic() - _last_gpu_request, 0)
 
     return jsonify(result)
 

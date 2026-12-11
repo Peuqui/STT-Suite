@@ -1,5 +1,7 @@
 """One Whisper run for the CPU and the GPU worker (``workers.run_whisper``), with the service's settings."""
+import itertools
 import queue
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,6 +36,15 @@ def test_auto_language_is_left_to_whisper_and_no_words_without_the_wish() -> Non
     result = workers.run_whisper(model, "a.wav", "auto", {}, False, "cuda")
     assert model.asked["language"] is None and model.asked["word_timestamps"] is False
     assert "segments" not in result and result["device"] == "cuda"
+
+
+def test_a_clock_set_back_during_a_run_gives_no_negative_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Seen under WSL: the wall clock is synced backwards while a recording is transcribed.
+    wall_clock = itertools.count(1000.0, -2.0)
+    monkeypatch.setattr(time, "time", lambda: next(wall_clock))
+    monkeypatch.setattr(workers, "parakeet_transcribe", lambda *args: ("Hallo", []))
+    assert workers.run_whisper(FakeWhisper(), "a.wav", "de", {}, False, "cuda")["time"] >= 0
+    assert workers.run_parakeet(object(), "a.wav", "de", "fp32", False, "cuda")["time"] >= 0
 
 
 def test_the_gpu_job_carries_the_same_settings(monkeypatch: pytest.MonkeyPatch) -> None:

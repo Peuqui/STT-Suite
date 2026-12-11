@@ -63,7 +63,7 @@ def load_parakeet(quality: str, provider: str):
     CUDA/cuDNN) — checked here, so a "GPU" worker never computes on the CPU.
     """
     import onnx_asr
-    t0 = time.time()
+    t0 = time.monotonic()
     model = onnx_asr.load_model(
         "nemo-parakeet-tdt-0.6b-v3", _parakeet_model_dir(),
         quantization="int8" if quality == "int8" else None, providers=[provider],
@@ -72,7 +72,7 @@ def load_parakeet(quality: str, provider: str):
     if active != provider:
         raise RuntimeError(f"Parakeet runs on {active}, not {provider}")
     vad = onnx_asr.load_vad("silero", providers=["CPUExecutionProvider"])
-    print(f"[Parakeet] Loaded {quality} on {provider} in {time.time() - t0:.1f}s", flush=True)
+    print(f"[Parakeet] Loaded {quality} on {provider} in {time.monotonic() - t0:.1f}s", flush=True)
     return model.with_vad(vad, batch_size=_PARAKEET_BATCH, max_speech_duration_s=PARAKEET_CHUNK_S,
                           min_silence_duration_ms=_PARAKEET_MERGE_SILENCE_MS).with_timestamps()
 
@@ -121,9 +121,9 @@ def parakeet_transcribe(model, wav_path: str, want_words: bool) -> tuple[str, li
 
 def run_parakeet(model, wav_path: str, language: str, quality: str, want_words: bool, device: str) -> dict:
     """One recording through Parakeet, as the answer of /transcribe has it; the same for the CPU and the GPU worker."""
-    t0 = time.time()
+    t0 = time.monotonic()
     text, words = parakeet_transcribe(model, wav_path, want_words)
-    elapsed = time.time() - t0
+    elapsed = time.monotonic() - t0
     print(f"[Parakeet] Transcribed ({device}, {quality}, {elapsed:.2f}s): {text[:80]}...", flush=True)
     payload = {"text": text, "time": round(elapsed, 3), "device": device, "engine": "parakeet", "quality": quality,
                # Parakeet detects the language itself and reports none.
@@ -136,7 +136,7 @@ def run_parakeet(model, wav_path: str, language: str, quality: str, want_words: 
 def run_whisper(model, audio_path: str, language: str, settings: dict[str, Any], want_words: bool, device: str) -> dict:
     """One recording through faster-whisper, as the answer of /transcribe has it; the same for the CPU and the GPU
     worker. `settings` are the decoding settings of the service (server.py `_whisper_settings`)."""
-    t0 = time.time()
+    t0 = time.monotonic()
     segments, info = model.transcribe(
         audio_path,
         language=language if language != "auto" else None,
@@ -156,7 +156,7 @@ def run_whisper(model, audio_path: str, language: str, settings: dict[str, Any],
         elif want_words:
             pieces.append((segment.start, segment.end, segment.text))
     text = " ".join(text_parts).strip()
-    elapsed = time.time() - t0
+    elapsed = time.monotonic() - t0
     print(f"[STT] Transcribed ({device}, {elapsed:.2f}s): {text[:80]}...", flush=True)
     payload = {"text": text, "time": round(elapsed, 3), "device": device, "language": info.language,
                "language_probability": round(info.language_probability, 3)}
@@ -173,7 +173,7 @@ def gpu_worker(req_queue: JobQueue, res_queue: JobQueue,
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu_uuid
     print(f"[STT/GPU] Worker started on GPU {gpu_idx} ({gpu_uuid}, PID {os.getpid()})", flush=True)
 
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
         if engine == "parakeet":
             model = load_parakeet(quality, "CUDAExecutionProvider")
@@ -185,7 +185,7 @@ def gpu_worker(req_queue: JobQueue, res_queue: JobQueue,
         print(f"[STT/GPU] Loading {engine} failed: {e}", flush=True)
         res_queue.put({"status": "failed", "error": str(e)})
         return
-    print(f"[STT/GPU] {engine} loaded in {time.time() - t0:.1f}s", flush=True)
+    print(f"[STT/GPU] {engine} loaded in {time.monotonic() - t0:.1f}s", flush=True)
 
     # Signal parent that we're ready
     res_queue.put({"status": "ready"})
@@ -234,7 +234,7 @@ def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
             data = data.reshape(-1, channels).mean(axis=1)
         return torch.from_numpy(data.copy()).unsqueeze(0), sample_rate
 
-    t0 = time.time()
+    t0 = time.monotonic()
     print(f"[Diarize] Loading pipeline '{model_name}'...", flush=True)
     try:
         # pyannote 4.x renamed the auth parameter to ``token``. Passing None
@@ -248,14 +248,14 @@ def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
         print(f"[Diarize] Loading failed: {e}", flush=True)
         res_queue.put({"status": "failed", "error": str(e)})
         return
-    print(f"[Diarize] Pipeline loaded in {time.time() - t0:.1f}s", flush=True)
+    print(f"[Diarize] Pipeline loaded in {time.monotonic() - t0:.1f}s", flush=True)
 
     res_queue.put({"status": "ready"})
 
     while True:  # until the service kills it, as the GPU worker
         job = req_queue.get()
         try:
-            t0 = time.time()
+            t0 = time.monotonic()
             kwargs = {"num_speakers": job["num_speakers"]} if job["num_speakers"] else {}  # 0: pyannote estimates
             waveform, sample_rate = load_wav16k(job["audio_path"])
             output = pipeline({"waveform": waveform, "sample_rate": sample_rate},
@@ -266,7 +266,7 @@ def diarize_worker(req_queue: JobQueue, res_queue: JobQueue,
             turns = [(seg.start, seg.end, spk)
                      for seg, _, spk in output.exclusive_speaker_diarization.itertracks(yield_label=True)]
             speakers = sorted({t[2] for t in turns})
-            elapsed = time.time() - t0
+            elapsed = time.monotonic() - t0
             print(f"[Diarize] {len(turns)} turns, {len(speakers)} speaker(s) "
                   f"({elapsed:.1f}s)", flush=True)
             result = {"turns": turns, "speakers": speakers, "time": round(elapsed, 3)}
