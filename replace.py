@@ -3,6 +3,7 @@ them as whole words, case ignored, with any space between the words of a variant
 expression for what variants cannot say. Rules apply top to bottom, each to the result of the one before.
 
 Taken over from Mundwerk's replace.rs (which no longer has its own list): the same rules, the same refusals."""
+import json
 import re
 from collections.abc import Callable
 from typing import Any
@@ -66,3 +67,9 @@ def _literal(written: str) -> Callable[[re.Match[str]], str]:
 def written_words(rules: list[dict[str, Any]]) -> list[str]:
     """What the rules write, once each in their order: the words the recognition should get right by itself."""
     return list(dict.fromkeys(rule["replacement"] for rule in rules if rule["replacement"].strip()))
+
+
+def rank(version: int, rules: list[dict[str, Any]]) -> tuple[int, str]:
+    """Which of two lists counts as the newer one: the higher version. At the same version the list whose text sorts
+    later, so two machines that changed it apart from each other still end up with one and the same list."""
+    return version, json.dumps(rules, sort_keys=True, ensure_ascii=False)

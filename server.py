@@ -152,6 +152,11 @@ _config: dict[str, Any] = {
     # Words the recognition gets wrong, especially names: [{"variants" or "pattern", "replacement"}], applied to the
     # text of every answer (replace.py); a request can switch it off with replace=0.
     "replacements": [],
+    # Counts the changes of `replacements`: of two machines the list with the higher version is the newer one, and the
+    # other machine takes it over (_adopt_newer_replacements). Only a change through /config counts up.
+    "replacements_version": 0,
+    # How often (s) this suite asks the machines of `hosts` for their list.
+    "replacements_sync_interval_s": int(os.environ.get("STT_REPLACEMENTS_SYNC_INTERVAL_S", "60")),
     # Whisper's initial prompt also gets what the replacements write (the names it should get right by itself).
     "replacements_in_prompt": False,
     # A machine that is off answers nothing: the probe's short limit (ms) decides that, instead of the
@@ -2176,6 +2181,7 @@ _NUMBERS = {
     "headroom_mib": lambda value: max(0, int(value)),
     "host_probe_timeout_ms": lambda value: max(50, int(value)),
     "host_timeout_s": lambda value: max(1, int(value)),
+    "replacements_sync_interval_s": lambda value: max(5, int(value)),
 }
 _FLAGS = ("vad_filter", "condition_on_previous_text", "replacements_in_prompt")
 _TEXTS = ("language", "initial_prompt")
@@ -2257,6 +2263,8 @@ def config_endpoint():
     received |= {key: str(data[key]) for key in _TEXTS if key in data}
     received |= {key: data[key] for key in ("auto_chain", "hosts", "replacements") if key in data}
 
+    if "replacements" in received and received["replacements"] != _config["replacements"]:
+        received["replacements_version"] = _config["replacements_version"] + 1
     changed = [key for key, value in received.items() if _config[key] != value]
     _config.update(received)
     if changed:
@@ -2270,6 +2278,56 @@ def config_endpoint():
 
     print(f"[STT] Config updated: {', '.join(changed)}", flush=True)
     return jsonify({"success": True, "changed": changed, "config": _config})
+
+
+def _newer_replacements_of(host: Host) -> tuple[int, list[dict]]:
+    """The replacement list and its version as the suite of `host` has them; :class:`RemoteUnavailable` when it sends
+    none (a suite without this feature) or one that is no list."""
+    _, answer = request_json(host, "GET", "/config", _config["host_probe_timeout_ms"] / 1000)
+    version = answer.get("replacements_version") if isinstance(answer, dict) else None
+    rules = answer.get("replacements") if isinstance(answer, dict) else None
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise RemoteUnavailable(f"{host.name} sends no replacement list version (a suite without this feature?)")
+    problem = replace.invalid(rules)
+    if problem or not isinstance(rules, list):  # the second test only tells the type checker what invalid() ruled out
+        raise RemoteUnavailable(f"{host.name} sends no usable replacement list: {problem}")
+    return version, rules
+
+
+def _adopt_newer_replacements(host: Host) -> None:
+    """Take over the list of the suite of `host` when it is the newer one (the higher version; at the same version
+    but another list, the one replace.rank puts first: then one of the two changes is lost, and the log says so)."""
+    version, rules = _newer_replacements_of(host)
+    if replace.rank(version, rules) <= replace.rank(_config["replacements_version"], _config["replacements"]):
+        return
+    separate_change = version == _config["replacements_version"]
+    _config.update(replacements=rules, replacements_version=version)
+    _save_config()
+    print(f"[STT] Replacement list taken over from {host.name} (version {version})"
+          + (": both machines had changed it, the change made here is gone" if separate_change else ""), flush=True)
+
+
+def _sync_replacements_once(problems: dict[str, str]) -> None:
+    """One round over the machines of `hosts`. A machine that is off is the normal case and stays quiet; any other
+    trouble is logged once per kind, so a wrong token does not fill the log every round."""
+    for entry in list(_config["hosts"]):
+        name = entry["name"]
+        try:
+            _adopt_newer_replacements(Host(**entry))
+            problems.pop(name, None)
+        except HostUnreachable:
+            problems.pop(name, None)
+        except (RemoteUnavailable, OSError) as trouble:  # OSError: the list could not be saved
+            if problems.get(name) != str(trouble):
+                problems[name] = str(trouble)
+                print(f"[STT] Replacement list not synchronised with {name}: {trouble}", flush=True)
+
+
+def _sync_replacements_forever() -> None:
+    problems: dict[str, str] = {}
+    while True:
+        _sync_replacements_once(problems)
+        time.sleep(_config["replacements_sync_interval_s"])
 
 
 @app.route("/replace", methods=["POST"])
@@ -2324,6 +2382,8 @@ if EAGER_LOAD:
         time.sleep(2)
         _preload_cpu()
     threading.Thread(target=_eager_load, daemon=True).start()
+
+threading.Thread(target=_sync_replacements_forever, daemon=True, name="replacements-sync").start()
 
 _gpu_seen_at_start = _reaches_gpu()
 print(f"[STT] GPU {'reached' if _gpu_seen_at_start else 'not reached'} by nvidia-smi at the start", flush=True)

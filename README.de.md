@@ -181,6 +181,7 @@ In `docker-compose.yml` oder als Umgebungsvariablen beim Start von Compose:
 | `STT_VRAM_FILE` | `vram_mib.json` | Freier VRAM (MiB), den eine Karte braucht, bevor ein Modell darauf geladen wird, je Whisper-Größe und Parakeet-Genauigkeit: Schätzwerte, ersetzt durch das, was ein Burn-in gemessen hat |
 | `STT_VRAM_MEASURED_FILE` | `/state/vram_measured.json` | Wo die gemessenen Werte liegen (Volume `stt_suite_state`); löschen, um zu den Schätzwerten zurückzukehren |
 | `STT_HOST_PROBE_TIMEOUT_MS` | `300` | Erste Einstellung von `host_probe_timeout_ms`: so lange wartet die Suite auf `GET /health` eines anderen Rechners; ein ausgeschalteter antwortet nie, die kurze Grenze entscheidet das schnell (mindestens 50) |
+| `STT_REPLACEMENTS_SYNC_INTERVAL_S` | `60` | Erste Einstellung von `replacements_sync_interval_s`: wie oft (s) die Suite die Rechner aus `hosts` nach ihrer [Ersetzungsliste](#ersetzungen) fragt (mindestens 5) |
 | `STT_HOST_TIMEOUT_S` | wie `STT_GPU_RESULT_TIMEOUT_S` | Erste Einstellung von `host_timeout_s`: so lange darf ein anderer Rechner für die Transkription brauchen (mindestens 1) |
 | `STT_HEADROOM_MIB` | `256` | Aufschlag: freier VRAM, der auf einer Karte über den Bedarf eines Modells hinaus bleibt; auch auf der Webseite einstellbar |
 | `STT_MEMORY_LIMIT` | `16g` | Arbeitsspeicher, den der Container nutzen darf, ohne Swap obendrauf: Das CPU-Modell bleibt im RAM, statt in Pausen ausgelagert zu werden (das machte das erste Diktat nach einer Pause um Sekunden langsamer). Harte Grenze: Darüber beendet der Kernel einen Prozess im Container, also deutlich über dem Spitzenbedarf ansetzen |
@@ -266,6 +267,13 @@ Rohtext.)
 `POST /replace` probiert eine Liste an einem Text, ohne sie zu speichern. Die Einstellung `replacements_in_prompt` hängt die
 Wörter, die die Regeln schreiben, auch an den Anfangstext von Whisper an, damit die Engine sie öfter selbst richtig trifft (wirkt
 nicht bei Parakeet).
+Die Liste hält sich auf den Rechnern aus `hosts` selbst gleich: jede Änderung über `/config` zählt `replacements_version` hoch, und
+alle `replacements_sync_interval_s` Sekunden (erster Wert aus `STT_REPLACEMENTS_SYNC_INTERVAL_S`, Standard 60, mindestens 5) fragt die
+Suite diese Rechner nach ihrer Liste, übernimmt die neuere (die höhere Version) und speichert sie. Ein Rechner, der aus ist, wird in
+der nächsten Runde einfach wieder gefragt. Die Liste nicht auf zwei Rechnern gleichzeitig ändern: dann geht eine der beiden
+Änderungen verloren (der Rechner, der weicht, schreibt es ins Log; bei gleicher Version gewinnt die Liste, die später sortiert,
+damit beide am Ende gleich sind). Jede Suite muss die andere unter `hosts` führen (mit ihrer Token-Datei), auch wenn die
+Automatik-Liste keinen ihrer Einträge nutzt.
 Auf der Webseite: Reiter Konfiguration, Abschnitt „Ersetzungen“: eine Zeile je Regel (Wörter oder regulärer Ausdruck,
 verschiebbar), der Schalter für den Anfangstext und ein Feld, mit dem man einen Text durch die Liste schickt, so wie sie im
 Formular steht, noch vor dem Speichern.

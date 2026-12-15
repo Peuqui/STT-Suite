@@ -169,7 +169,7 @@ def test_the_list_is_set_through_config(client: Any, suite: None) -> None:
     rules = [words(["a"], "b")]
     answer = client.post("/config", json={"replacements": rules, "replacements_in_prompt": True}, headers=TOKEN)
     assert answer.status_code == 200
-    assert sorted(answer.json["changed"]) == ["replacements", "replacements_in_prompt"]
+    assert sorted(answer.json["changed"]) == ["replacements", "replacements_in_prompt", "replacements_version"]
     assert server._config["replacements"] == rules
     assert client.get("/config", headers=TOKEN).json["replacements"] == rules
 

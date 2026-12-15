@@ -134,6 +134,10 @@ export function configView({ show, fail }) {
   // words, case ignored, variants separated by |) or a regular expression. Applied to the text of every answer.
   function replacementList() {
     return h('div', {},
+      // Always visible, not a tooltip: what the list does with the other machines and what to keep in mind.
+      h('p', { class: 'muted' }, config.hosts.length
+        ? t('replacementsSync', { version: config.replacements_version, hosts: config.hosts.map((host) => host.name).join(', '), seconds: config.replacements_sync_interval_s })
+        : t('replacementsAlone', { version: config.replacements_version })),
       draft.replacements.map((rule, index) => h('div', { class: 'row rule' },
         h('button', { class: 'small', title: t('up'), onclick: () => moveRule(index, -1) }, '↑'),
         h('button', { class: 'small', title: t('down'), onclick: () => moveRule(index, 1) }, '↓'),

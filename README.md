@@ -180,6 +180,7 @@ Tests: `python3 -m venv .venv && .venv/bin/pip install -r requirements-test.txt 
 | `STT_VRAM_FILE` | `vram_mib.json` | Free VRAM (MiB) a card needs before a model is loaded on it, per Whisper size and Parakeet precision: estimates, replaced by what a burn-in measured |
 | `STT_VRAM_MEASURED_FILE` | `/state/vram_measured.json` | Where the measured needs are kept (volume `stt_suite_state`); delete it to return to the estimates |
 | `STT_HOST_PROBE_TIMEOUT_MS` | `300` | First value of `host_probe_timeout_ms`: how long the suite waits for another machine's `GET /health`; a machine that is off never answers, the short limit decides that fast (at least 50) |
+| `STT_REPLACEMENTS_SYNC_INTERVAL_S` | `60` | First value of `replacements_sync_interval_s`: how often (s) the suite asks the machines of `hosts` for their [replacement list](#replacements) (at least 5) |
 | `STT_HOST_TIMEOUT_S` | as `STT_GPU_RESULT_TIMEOUT_S` | First value of `host_timeout_s`: how long another machine may take for the transcription (at least 1) |
 | `STT_HEADROOM_MIB` | `256` | The margin: free VRAM kept on a card beyond what a model needs; also set on the web page |
 | `STT_MEMORY_LIMIT` | `16g` | Memory the container may use, with no swap on top: the CPU model stays in RAM instead of being swapped out in pauses (which made the first dictation after a pause seconds slower). Hard limit: above it the kernel ends a process in the container, so keep it well above the peak |
@@ -260,6 +261,12 @@ along with the recording, so a request with `replace=0` gets the text as the eng
 this feature ignores it and returns the plain text.) `POST /replace` tries a list on a text without saving it.
 The setting `replacements_in_prompt` also appends the words the rules write to Whisper's initial prompt, so that the engine gets
 them right by itself more often (no effect on Parakeet).
+The list keeps itself alike on the machines of `hosts`: every change through `/config` counts `replacements_version` up, and every
+`replacements_sync_interval_s` seconds (first value from `STT_REPLACEMENTS_SYNC_INTERVAL_S`, default 60, at least 5) the suite asks
+those machines for their list and takes over the newer one (the higher version) and saves it. A machine that is off is simply asked
+again in the next round. Do not change the list on two machines at the same time: then one of the two changes is lost (the machine
+that gives way writes it to the log; at the same version the list that sorts later wins, so both end up alike). Every suite has to
+list the other one under `hosts` (with its token file), also if the auto list uses none of its entries.
 On the web page: tab Configuration, section "Replacements": a row per rule (words or regular expression, moved up and down),
 the switch for the prompt and a field to try a text through the list as it stands in the form, before it is saved.
 [Mundwerk](https://github.com/Peuqui/Mundwerk) used to have this list itself and now relies on the suite's.
