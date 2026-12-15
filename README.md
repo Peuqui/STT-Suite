@@ -88,6 +88,7 @@ If the container loses the GPU it reached at its start (for example after Window
 | GET | `/health` | Readiness: `machine` (this machine's name, the hostname; also in `/status`), `status`, `model_loaded`, loaded models per device (`gpu_loaded` is true only once the GPU worker is ready to transcribe, not while it still loads; `cpu_engine`/`cpu_model` and `gpu_engine`/`gpu_model` name the model in memory, else the configured one, the model as `large-v3` or `parakeet-fp32`), `gpu_busy`, `gpu_ttl_remaining_seconds` (null: no GPU worker or it never expires; a job in flight holds the whole idle time; the same in `/status`) |
 | GET | `/status` | Detailed status and the full runtime configuration. `gpu_workers`: the GPU workers a dictation can run on, `[{"host", "engine", "model", "busy", "ttl_remaining_seconds"}]`: this machine's first (`host` = `machine`), then each machine of `hosts` that an enabled `cuda` entry of `auto_chain` uses and whose `GET /health` shows a loaded GPU worker (a machine that does not answer is missing). `gpu_loaded` and the other fields stay this machine's own |
 | GET/POST | `/config` | Read or change the runtime configuration (JSON) |
+| POST | `/replace` | A text through a replacement list without changing anything: JSON `{"text", "replacements"}` (the draft to try; left out: the saved list) answers `{"text"}`; `400` for a bad list. See [Replacements](#replacements) |
 | GET | `/hosts` | The machines of `hosts` and whether their suite answers, asked in parallel (limit `host_probe_timeout_ms`): `{"hosts": [{"name", "url", "reachable", "error", "health"}]}`, `health` is the other side's `GET /health`, `error` the reason when it does not answer |
 | GET | `/hosts/<name>/engines`, `/hosts/<name>/burn-in` | The other suite's `GET /engines` and `GET /burn-in` for the machine `<name>` (from `hosts`), passed through; the wait is `host_probe_timeout_ms`. Unknown name: `404` `unknown_host`; machine not reachable: `502` `host_unreachable` with the reason |
 | POST | `/hosts/<name>/burn-in` | Starts the burn-in on that machine's suite (JSON `{"engine", "model"}`). It changes something, so it needs this service's token also on loopback. A refusal of the other side (`409` `burn_in_running`, `409` `gpu_busy`, `400` …) comes back with its status and body |
@@ -109,6 +110,7 @@ If the container loses the GPU it reached at its start (for example after Window
 | `diarize` | `1` to label speakers (default off) |
 | `num_speakers` | Optional hint when the number of speakers is known |
 | `speech_span` | `1` to get `speech_start` and `speech_end` in the answer: seconds from the start of the recording to the beginning of the first and the end of the last recognised word (both `null` when no word was recognised); default off |
+| `replace` | `0` to get the text as the engine wrote it, without the [replacement list](#replacements); default on |
 | `engine` | `whisper` or `parakeet`; default the engine configured for the device (`cpu_engine`, `gpu_engine`) |
 | `model` | Whisper only: a size such as `medium`; default `cpu_model` or `gpu_model`, by device |
 | `quality` | Parakeet only: `fp32` or `int8`; default `cpu_quality` or `gpu_quality`, by device |
@@ -240,6 +242,25 @@ entries are passed over too (one that answers but refuses, such as a `503` for a
 always mean this machine. On the web page: tab Configuration, section "Machines" (name, address, token file as a path inside
 the container, the two waits) and in the automatic list a choice of machine per entry; an entry using a machine missing above is
 marked and Save is greyed out. Tab Engines: one section per machine, all built alike ("This machine", then the names from `hosts`) with reachable or not (with the reason and the address; `GET /hosts`, refreshed with the rest), the progress of a burn-in and the model table (engine, model, state, need, source, buttons); the measurement runs on that machine. "Release" and "Release all" exist only in this machine's section; another machine's models are released by its GPU-Orc. One burn-in per machine is enough, not one per card: Parakeet fp32 measured 3720 MiB on the 3090 Ti and 3714 MiB on the Mini. Tab Test: the answer names the machine and lists the fallback. Background and plan, in German: [docs/PLAN-ANDERE-RECHNER.de.md](docs/PLAN-ANDERE-RECHNER.de.md).
+
+## Replacements
+
+Words the recognition gets wrong, names above all (`Falscode` instead of `VS Code`), are corrected by the setting
+`replacements`: a list of rules, each with `replacement` (what is written instead) and either `variants` (whole words, case
+ignored, any whitespace between the words of a variant: `{"variants": ["Komm mit", "Kommit"], "replacement": "commit"}`) or
+`pattern` (a regular expression in Python's `re` syntax, for what variants cannot say: `{"pattern": "(?i)\\bagent[ -]?org?\\b",
+"replacement": "Agent-Orc"}`). The rules go over the text from the top down, each over the result of the one before; a `$` or a
+backslash in the replacement is written as it stands. A rule with neither or both of `variants` and `pattern`, an empty variant,
+an empty pattern or a pattern that is no regular expression is refused (`400`), and so is a saved list that has one.
+
+The list goes over `text` and `text_speakers` of every answer, right before it is returned: also over what another machine of
+`hosts` transcribed (the suite hands the recording over with `replace=0`, so the list is applied once, by the suite that was asked
+first). A request with `replace=0` gets the text as the engine wrote it. `POST /replace` tries a list on a text without saving it.
+The setting `replacements_in_prompt` also appends the words the rules write to Whisper's initial prompt, so that the engine gets
+them right by itself more often (no effect on Parakeet).
+On the web page: tab Configuration, section "Replacements": a row per rule (words or regular expression, moved up and down),
+the switch for the prompt and a field to try a text through the list as it stands in the form, before it is saved.
+[Mundwerk](https://github.com/Peuqui/Mundwerk) used to have this list itself and now relies on the suite's.
 
 ## Troubleshooting
 

@@ -127,8 +127,9 @@ def test_the_fields_and_the_original_recording_go_to_the_host(client: Any, calls
     first, second = calls.sent
     for sent in (first, second):  # the upload, not the 16 kHz copy the decoder stand-in makes
         assert not sent.pop("file").endswith(".16k.wav")
-    assert first == {"device": "cuda", "engine": "parakeet", "language": "en", "quality": "int8"}
-    assert second == {"device": "cpu", "engine": "whisper", "language": "en", "model": "large-v3"}
+    # replace=0: the list is applied once, over the answer, by the suite that was asked first.
+    assert first == {"device": "cuda", "engine": "parakeet", "language": "en", "quality": "int8", "replace": "0"}
+    assert second == {"device": "cpu", "engine": "whisper", "language": "en", "model": "large-v3", "replace": "0"}
 
 
 def test_a_local_answer_names_no_host(client: Any, calls: Calls) -> None:

@@ -89,6 +89,7 @@ Verliert der Container die GPU, die er beim Start erreichte (etwa nachdem Window
 | GET | `/health` | Bereitschaft: `machine` (der Name dieses Rechners, der Hostname; auch in `/status`), `status`, `model_loaded`, geladene Modelle je Gerät (`gpu_loaded` ist erst wahr, wenn der GPU-Worker bereit zum Transkribieren ist, nicht solange er noch lädt; `cpu_engine`/`cpu_model` und `gpu_engine`/`gpu_model` nennen das Modell im Speicher, sonst das eingestellte, das Modell als `large-v3` oder `parakeet-fp32`), `gpu_busy`, `gpu_ttl_remaining_seconds` (null: kein GPU-Worker oder er läuft nie ab; ein laufender Auftrag hält die ganze Leerlaufzeit; ebenso in `/status`) |
 | GET | `/status` | Ausführlicher Status und die vollständige Laufzeit-Konfiguration. `gpu_workers`: die GPU-Worker, auf denen ein Diktat laufen kann, `[{"host", "engine", "model", "busy", "ttl_remaining_seconds"}]`: zuerst der dieses Rechners (`host` = `machine`), dann je Rechner aus `hosts`, den ein eingeschalteter `cuda`-Eintrag von `auto_chain` benutzt und dessen `GET /health` einen geladenen GPU-Worker zeigt (ein Rechner, der nicht antwortet, fehlt). `gpu_loaded` und die übrigen Felder bleiben die dieses Rechners |
 | GET/POST | `/config` | Laufzeit-Konfiguration lesen oder ändern (JSON) |
+| POST | `/replace` | Ein Text durch eine Ersetzungsliste, ohne etwas zu ändern: JSON `{"text", "replacements"}` (der zu probierende Entwurf; ohne ihn: die gespeicherte Liste) antwortet `{"text"}`; `400` bei einer ungültigen Liste. Siehe [Ersetzungen](#ersetzungen) |
 | GET | `/hosts` | Die Rechner aus `hosts` und ob ihre Suite antwortet, parallel gefragt (Grenze `host_probe_timeout_ms`): `{"hosts": [{"name", "url", "reachable", "error", "health"}]}`, `health` ist das `GET /health` der Gegenseite, `error` der Grund, wenn sie nicht antwortet |
 | GET | `/hosts/<name>/engines`, `/hosts/<name>/burn-in` | Das `GET /engines` bzw. `GET /burn-in` der Suite des Rechners `<name>` (aus `hosts`), durchgereicht; die Wartezeit ist `host_probe_timeout_ms`. Unbekannter Name: `404` `unknown_host`; Rechner nicht erreichbar: `502` `host_unreachable` mit Grund |
 | POST | `/hosts/<name>/burn-in` | Startet den Burn-in auf der Suite jenes Rechners (JSON `{"engine", "model"}`). Verändert etwas, braucht also das Token dieses Dienstes auch auf Loopback. Eine Ablehnung der Gegenseite (`409` `burn_in_running`, `409` `gpu_busy`, `400` …) kommt mit ihrem Status und Körper zurück |
@@ -110,6 +111,7 @@ Verliert der Container die GPU, die er beim Start erreichte (etwa nachdem Window
 | `diarize` | `1`, um Sprecher zu kennzeichnen (Standard: aus) |
 | `num_speakers` | Optionaler Hinweis, wenn die Sprecherzahl bekannt ist |
 | `speech_span` | `1`, um `speech_start` und `speech_end` in der Antwort zu erhalten: Sekunden ab Beginn der Aufnahme bis zum Anfang des ersten und zum Ende des letzten erkannten Worts (beide `null`, wenn kein Wort erkannt wurde); Standard: aus |
+| `replace` | `0`, um den Text so zu erhalten, wie die Engine ihn schrieb, ohne die [Ersetzungsliste](#ersetzungen); Standard: an |
 | `engine` | `whisper` oder `parakeet`; Standard die für das Gerät eingestellte Engine (`cpu_engine`, `gpu_engine`) |
 | `model` | nur Whisper: eine Größe wie `medium`; Standard `cpu_model` bzw. `gpu_model`, je nach Gerät |
 | `quality` | nur Parakeet: `fp32` oder `int8`; Standard `cpu_quality` bzw. `gpu_quality`, je nach Gerät |
@@ -242,6 +244,29 @@ als `200`, geht die Liste mit dem nächsten Eintrag weiter. Ein Rechner, der auf
 derselben Anfrage nicht noch einmal gefragt: Seine übrigen Einträge fallen mit weg (einer, der antwortet, aber ablehnt, etwa mit
 `503` bei voller Karte, behält sie). Die Sprechertrennung (`diarize=1`) und die Sprechspanne (`speech_span=1`) macht der Rechner, der transkribiert.
 `device=cuda` und `device=cpu` meinen immer diesen Rechner. Auf der Webseite: Reiter Konfiguration, Abschnitt „Rechner“ (Name, Adresse, Token-Datei als Pfad im Container, die zwei Wartezeiten) und in der Automatik-Liste je Eintrag die Auswahl des Rechners; benutzt ein Eintrag einen Rechner, der oben fehlt, ist er markiert und Speichern ausgegraut. Reiter Engines: je Rechner ein gleich gebauter Abschnitt („Dieser Rechner“, dann die Namen aus `hosts`) mit erreichbar oder nicht (mit Grund und Adresse, `GET /hosts`, im selben Takt wie der Rest), dem Fortschritt eines Burn-ins und der Modelltabelle (Engine, Modell, Zustand, Bedarf, Quelle, Knöpfe); die Messung läuft auf dem jeweiligen Rechner. „Freigeben“ und „Alle freigeben“ gibt es nur im Abschnitt dieses Rechners; die Modelle eines anderen gibt dessen GPU-Orc frei. Ein Burn-in je Rechner genügt, nicht je Karte: Parakeet fp32 belegte gemessen 3720 MiB auf der 3090 Ti und 3714 MiB auf dem Mini. Reiter Probe: die Antwort nennt den Rechner und listet den Rückfall. Hintergrund und Plan: [docs/PLAN-ANDERE-RECHNER.de.md](docs/PLAN-ANDERE-RECHNER.de.md).
+
+## Ersetzungen
+
+Wörter, die die Erkennung falsch versteht, vor allem Namen (`Falscode` statt `VS Code`), korrigiert die Einstellung
+`replacements`: eine Liste von Regeln, jede mit `replacement` (was stattdessen geschrieben wird) und entweder `variants`
+(ganze Wörter, Groß- und Kleinschreibung egal, beliebig viel Leerraum zwischen den Wörtern einer Variante:
+`{"variants": ["Komm mit", "Kommit"], "replacement": "commit"}`) oder `pattern` (ein regulärer Ausdruck in der Syntax von
+Pythons `re`, für das, was Varianten nicht sagen können: `{"pattern": "(?i)\\bagent[ -]?org?\\b", "replacement": "Agent-Orc"}`).
+Die Regeln gehen von oben nach unten über den Text, jede über das Ergebnis der vorigen; ein `$` oder ein Backslash im Ersatz
+wird so geschrieben, wie er dasteht. Eine Regel mit keinem oder beiden von `variants` und `pattern`, eine leere Variante, ein
+leeres Muster oder ein Muster, das kein regulärer Ausdruck ist, wird abgelehnt (`400`), ebenso eine gespeicherte Liste, die so
+etwas enthält.
+
+Die Liste geht über `text` und `text_speakers` jeder Antwort, unmittelbar bevor sie zurückgegeben wird: auch über das, was ein
+anderer Rechner aus `hosts` transkribiert hat (die Suite gibt ihm die Aufnahme mit `replace=0`, die Liste wird also einmal
+angewendet, von der Suite, die zuerst gefragt wurde). Eine Anfrage mit `replace=0` erhält den Text, wie die Engine ihn schrieb.
+`POST /replace` probiert eine Liste an einem Text, ohne sie zu speichern. Die Einstellung `replacements_in_prompt` hängt die
+Wörter, die die Regeln schreiben, auch an den Anfangstext von Whisper an, damit die Engine sie öfter selbst richtig trifft (wirkt
+nicht bei Parakeet).
+Auf der Webseite: Reiter Konfiguration, Abschnitt „Ersetzungen“: eine Zeile je Regel (Wörter oder regulärer Ausdruck,
+verschiebbar), der Schalter für den Anfangstext und ein Feld, mit dem man einen Text durch die Liste schickt, so wie sie im
+Formular steht, noch vor dem Speichern.
+[Mundwerk](https://github.com/Peuqui/Mundwerk) hatte diese Liste früher selbst und verlässt sich jetzt auf die der Suite.
 
 ## Fehlersuche
 

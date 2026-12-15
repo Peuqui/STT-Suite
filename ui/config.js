@@ -105,6 +105,55 @@ export function configView({ show, fail }) {
       h('div', { class: 'actions' }, h('button', { class: 'small', onclick: () => { draft.auto_chain.push(newEntry()); render() } }, t('add'))))
   }
 
+  const ruleKind = (rule) => (rule.pattern === undefined || rule.pattern === null ? 'words' : 'pattern')
+
+  function moveRule(index, delta) {
+    const target = index + delta
+    if (target < 0 || target >= draft.replacements.length) return
+    draft.replacements.splice(target, 0, draft.replacements.splice(index, 1)[0])
+    render()
+  }
+
+  // Changing the kind of a rule keeps what was typed: the variants become the pattern (joined with |) and back.
+  function changeRuleKind(rule, kind) {
+    if (kind === 'words') { rule.variants = rule.pattern ? [rule.pattern] : []; delete rule.pattern } else { rule.pattern = rule.variants.join('|'); delete rule.variants }
+    render()
+  }
+
+  // What was last tried with the probe, kept while the form is drawn again.
+  const probe = { text: '', result: null }
+
+  async function tryReplacements() {
+    try {
+      probe.result = (await service.tryReplacements(probe.text, draft.replacements)).text
+      render()
+    } catch (error) { fail(error) }
+  }
+
+  // The replacement list: what the recognition gets wrong, rule by rule from the top; each rule is words (whole
+  // words, case ignored, variants separated by |) or a regular expression. Applied to the text of every answer.
+  function replacementList() {
+    return h('div', {},
+      draft.replacements.map((rule, index) => h('div', { class: 'row rule' },
+        h('button', { class: 'small', title: t('up'), onclick: () => moveRule(index, -1) }, '↑'),
+        h('button', { class: 'small', title: t('down'), onclick: () => moveRule(index, 1) }, '↓'),
+        h('select', { onchange: (event) => changeRuleKind(rule, event.target.value) },
+          ['words', 'pattern'].map((kind) => h('option', { value: kind, selected: kind === ruleKind(rule) }, t(kind === 'words' ? 'ruleWords' : 'rulePattern')))),
+        ruleKind(rule) === 'words'
+          ? h('input', { type: 'text', value: rule.variants.join(' | '), placeholder: 'Komm mit | Kommit', spellcheck: 'false', onchange: (event) => { rule.variants = event.target.value.split('|').map((variant) => variant.trim()).filter(Boolean) } })
+          : h('input', { type: 'text', value: rule.pattern, placeholder: '(?i)\\bagent[ -]?org?\\b', spellcheck: 'false', onchange: (event) => { rule.pattern = event.target.value } }),
+        h('span', {}, '→'),
+        h('input', { type: 'text', value: rule.replacement, placeholder: 'commit', spellcheck: 'false', onchange: (event) => { rule.replacement = event.target.value } }),
+        h('button', { class: 'small', onclick: () => { draft.replacements.splice(index, 1); render() } }, t('remove')))),
+      h('div', { class: 'actions' }, h('button', { class: 'small', onclick: () => { draft.replacements.push({ variants: [], replacement: '' }); render() } }, t('add'))),
+      h('div', { class: 'fields' }, h('span'), check('replacements_in_prompt', t('replacementsInPrompt'))),
+      h('h3', {}, t('replacementsProbe')),
+      h('div', { class: 'row' },
+        h('input', { type: 'text', class: 'grow', value: probe.text, placeholder: t('replacementsProbePlaceholder'), oninput: (event) => (probe.text = event.target.value) }),
+        h('button', { class: 'small', onclick: tryReplacements }, t('replacementsTry'))),
+      probe.result === null ? null : h('div', { class: 'transcript' }, probe.result))
+  }
+
   const group = (title, hint, ...fields) => h('fieldset', {}, h('legend', {}, title), hint ? h('p', { class: 'muted' }, hint) : null, h('div', { class: 'fields' }, fields))
 
   // The form starts from what the service has, once per load: drawing it again (a moved or added entry, a
@@ -115,6 +164,8 @@ export function configView({ show, fail }) {
       'host_probe_timeout_ms', 'host_timeout_s']) draft[key] = config[key]
     draft.auto_chain = structuredClone(config.auto_chain)
     draft.hosts = structuredClone(config.hosts)
+    draft.replacements = structuredClone(config.replacements)
+    draft.replacements_in_prompt = config.replacements_in_prompt
   }
 
   function render() {
@@ -137,6 +188,7 @@ export function configView({ show, fail }) {
         h('label', {}, t('gpuQuality')), choose('gpu_quality', config.parakeet_qualities, parakeetLabel)),
       h('fieldset', {}, h('legend', {}, t('groupHosts')), h('p', { class: 'muted' }, t('groupHostsHint')), hostList()),
       h('fieldset', {}, h('legend', {}, t('groupAuto')), h('p', { class: 'muted' }, t('groupAutoHint')), autoList()),
+      h('fieldset', {}, h('legend', {}, t('groupReplacements')), h('p', { class: 'muted' }, t('groupReplacementsHint')), replacementList()),
       group(t('groupGeneral'), '',
         h('label', {}, t('languageField')), text('language'),
         h('label', {}, t('ttl')), number('gpu_ttl_minutes'),

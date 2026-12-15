@@ -52,5 +52,7 @@ export const service = {
   releaseGpu: (force) => json('../gpu/release', { method: 'POST', body: { items: 'all', force, reason: RELEASE_REASON } }),
   burnIn: (host) => json(`${base(host)}/burn-in`),
   startBurnIn: (host, engine, model) => json(`${base(host)}/burn-in`, { method: 'POST', body: { engine, model } }),
+  // A text through a replacement list (a draft or, without `replacements`, the saved one); nothing is saved.
+  tryReplacements: (text, replacements) => json('../replace', { method: 'POST', body: { text, replacements } }),
   transcribe: (form) => json('../transcribe', { method: 'POST', body: form }),
 }

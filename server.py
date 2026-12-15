@@ -58,6 +58,7 @@ from typing import Any, Protocol
 
 from flask import Flask, jsonify, redirect, request, send_from_directory
 
+import replace
 from auth import TOKEN_HEADER, access_for, read_token
 from gpu_orc_client import GpuOrc, GpuOrcError
 from remote import (
@@ -148,6 +149,11 @@ _config: dict[str, Any] = {
     "auto_chain": None,
     # Other machines running this suite: [{"name", "url", "token_file"}]; the auto list refers to them by name.
     "hosts": [],
+    # Words the recognition gets wrong, especially names: [{"variants" or "pattern", "replacement"}], applied to the
+    # text of every answer (replace.py); a request can switch it off with replace=0.
+    "replacements": [],
+    # Whisper's initial prompt also gets what the replacements write (the names it should get right by itself).
+    "replacements_in_prompt": False,
     # A machine that is off answers nothing: the probe's short limit (ms) decides that, instead of the
     # connection attempt's several seconds. A machine that is on gets host_timeout_s (s) for the transcription,
     # as long as the own GPU does.
@@ -218,11 +224,11 @@ def _resolve_initial_prompt(language: str) -> str | None:
     that detection.
     """
     configured = _config["initial_prompt"]
-    if not configured:
-        return None
-    if configured != "auto":
-        return configured
-    return _INITIAL_PROMPTS.get(language)
+    if configured == "auto":
+        configured = _INITIAL_PROMPTS.get(language, "")
+    if _config["replacements_in_prompt"]:
+        configured = " ".join(filter(None, [configured, ", ".join(replace.written_words(_config["replacements"]))]))
+    return configured or None
 EAGER_LOAD = os.environ.get("STT_EAGER_LOAD", "1") in ("1", "true", "True")
 
 # Free VRAM (MiB) a card needs for each model before it is loaded there: the shipped estimates
@@ -1458,6 +1464,7 @@ class Job:
     diarize: bool
     num_speakers: int
     speech_span: bool = False
+    replace: bool = True  # the replacement list goes over the text before it is returned
     diarize_ticket: DiarizeTicket | None = None  # the local diarization, once queued
     diarize_tried: bool = False
     hosts_asked: HostAnswers = field(default_factory=dict)
@@ -1529,7 +1536,8 @@ def _remote_fields(candidate: dict, job: Job) -> dict[str, str]:
         fields |= {"diarize": "1", "num_speakers": str(job.num_speakers)}
     if job.speech_span:
         fields["speech_span"] = "1"
-    return fields
+    # The list is applied once, by the suite that was asked first, over what the other machine returns.
+    return fields | {"replace": "0"}
 
 
 def _run_on_host(candidate: dict, job: Job) -> dict:
@@ -1826,6 +1834,8 @@ def transcribe():
         diarize:      "1" to label speakers (default: off — pointless for
                       short voice commands, only worth it for interviews)
         num_speakers: Optional hint if the speaker count is known
+        replace:      "0" to get the text as the engine wrote it, without the replacement list of the
+                      settings (default: "1"). Over the whole answer: `text` and `text_speakers`.
         speech_span:  "1" to get `speech_start` and `speech_end` in the answer: seconds from the start
                       of the recording to the first word's beginning and the last word's end
                       (both null when no word was recognised)
@@ -1843,6 +1853,7 @@ def transcribe():
     language = request.form.get("language", _config["language"])
     diarize = request.form.get("diarize", "0") in ("1", "true", "True")
     speech_span = request.form.get("speech_span", "0") in ("1", "true", "True")
+    replacing = request.form.get("replace", "1") in ("1", "true", "True")
     try:
         num_speakers = int(request.form.get("num_speakers", "0"))
     except ValueError:
@@ -1885,7 +1896,7 @@ def transcribe():
         # The local diarization is queued by the plan right before the first local candidate runs (so it
         # runs on its own card while that one transcribes, and not at all when another machine does it).
         job = Job(upload_path=tmp_path, work_path=work_path, language=language, diarize=diarize, num_speakers=num_speakers,
-                  speech_span=speech_span)
+                  speech_span=speech_span, replace=replacing)
         try:
             return _answer(plan, job)
         finally:
@@ -1917,6 +1928,10 @@ def _answer(plan: list[dict], job: Job):
         if (ticket := job.take_diarization()) is not None:
             _add_speakers(result, ticket)
     result.pop("segments", None)
+    if job.replace:
+        for key in ("text", "text_speakers"):
+            if key in result:
+                result[key] = replace.apply(_config["replacements"], result[key])
     if skipped:
         result["fallback"] = skipped
     return jsonify(result)
@@ -2160,7 +2175,7 @@ _NUMBERS = {
     "host_probe_timeout_ms": lambda value: max(50, int(value)),
     "host_timeout_s": lambda value: max(1, int(value)),
 }
-_FLAGS = ("vad_filter", "condition_on_previous_text")
+_FLAGS = ("vad_filter", "condition_on_previous_text", "replacements_in_prompt")
 _TEXTS = ("language", "initial_prompt")
 
 
@@ -2216,13 +2231,15 @@ def config_endpoint():
                         "parakeet_qualities": PARAKEET_QUALITIES, "devices": DEVICES})
 
     data = request.get_json(silent=True) or {}
-    unknown = sorted(set(data) - set(_CHOICES) - set(_NUMBERS) - set(_FLAGS) - set(_TEXTS) - {"auto_chain", "hosts"})
+    unknown = sorted(set(data) - set(_CHOICES) - set(_NUMBERS) - set(_FLAGS) - set(_TEXTS) - {"auto_chain", "hosts", "replacements"})
     if unknown:
         return _error(400, "bad_request", f"Unknown settings: {unknown}")
     for key, allowed in _CHOICES.items():
         if key in data and data[key] not in allowed:
             return _error(400, "bad_request", f"Invalid {key}: {data[key]!r}. Use one of {allowed}")
     if "hosts" in data and (invalid := _valid_hosts(data["hosts"])):
+        return _error(400, "bad_request", invalid)
+    if "replacements" in data and (invalid := replace.invalid(data["replacements"])):
         return _error(400, "bad_request", invalid)
     # The list is checked against the hosts that hold after this request, also when only the hosts change:
     # a machine the list still uses cannot go.
@@ -2236,7 +2253,7 @@ def config_endpoint():
     received |= {key: data[key] for key in _CHOICES if key in data}
     received |= {key: bool(data[key]) for key in _FLAGS if key in data}
     received |= {key: str(data[key]) for key in _TEXTS if key in data}
-    received |= {key: data[key] for key in ("auto_chain", "hosts") if key in data}
+    received |= {key: data[key] for key in ("auto_chain", "hosts", "replacements") if key in data}
 
     changed = [key for key, value in received.items() if _config[key] != value]
     _config.update(received)
@@ -2253,6 +2270,20 @@ def config_endpoint():
     return jsonify({"success": True, "changed": changed, "config": _config})
 
 
+@app.route("/replace", methods=["POST"])
+def try_replacements():
+    """Run a text through a replacement list without changing anything: the list in the body (to try a draft before
+    it is saved), else the saved one. Body: {"text": "...", "replacements": [...]}."""
+    data = request.get_json(silent=True) or {}
+    text = data.get("text")
+    if not isinstance(text, str):
+        return _error(400, "bad_request", "text is required")
+    rules = data.get("replacements", _config["replacements"])
+    if invalid := replace.invalid(rules):
+        return _error(400, "bad_request", invalid)
+    return jsonify({"text": replace.apply(rules, text)})
+
+
 # ── Startup ──────────────────────────────────────────────────
 
 _invalid = {key: _config[key] for key, allowed in _CHOICES.items() if _config[key] not in allowed}
@@ -2262,7 +2293,8 @@ if _invalid:
 
 def _require_valid_lists() -> None:
     """A saved list in an older shape (an auto list without `host`) is not mended: the service stops and says so."""
-    problem = _valid_hosts(_config["hosts"]) or _valid_auto_chain(_config["auto_chain"], _config["hosts"])
+    problem = (_valid_hosts(_config["hosts"]) or _valid_auto_chain(_config["auto_chain"], _config["hosts"])
+               or replace.invalid(_config["replacements"]))
     if problem:
         raise SystemExit(f"{_CONFIG_FILE}: {problem} — fix or delete the file")
 
