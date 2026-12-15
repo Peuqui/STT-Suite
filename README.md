@@ -253,9 +253,11 @@ ignored, any whitespace between the words of a variant: `{"variants": ["Komm mit
 backslash in the replacement is written as it stands. A rule with neither or both of `variants` and `pattern`, an empty variant,
 an empty pattern or a pattern that is no regular expression is refused (`400`), and so is a saved list that has one.
 
-The list goes over `text` and `text_speakers` of every answer, right before it is returned: also over what another machine of
-`hosts` transcribed (the suite hands the recording over with `replace=0`, so the list is applied once, by the suite that was asked
-first). A request with `replace=0` gets the text as the engine wrote it. `POST /replace` tries a list on a text without saving it.
+The list goes over `text` and `text_speakers` of every answer the machine transcribed itself, right before it is returned. What
+another machine of `hosts` transcribed comes back as it is and is passed on unchanged: that machine applied its own list, so
+every machine is set up alike (same code, same list), in whichever direction a recording travels. The request's `replace` goes
+along with the recording, so a request with `replace=0` gets the text as the engine wrote it, on any machine. (A machine without
+this feature ignores it and returns the plain text.) `POST /replace` tries a list on a text without saving it.
 The setting `replacements_in_prompt` also appends the words the rules write to Whisper's initial prompt, so that the engine gets
 them right by itself more often (no effect on Parakeet).
 On the web page: tab Configuration, section "Replacements": a row per rule (words or regular expression, moved up and down),

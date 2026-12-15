@@ -119,7 +119,8 @@ def test_the_speaker_text_goes_through_the_list_too(client: Any, suite: None, mo
     assert answer["text_speakers"] == "[SPEAKER_00] Dann commit"
 
 
-def test_the_answer_of_another_machine_goes_through_this_list_once(client: Any, suite: None, monkeypatch: pytest.MonkeyPatch) -> None:
+def ask_through_host(client: Any, monkeypatch: pytest.MonkeyPatch, **form: str) -> tuple[Any, list[dict[str, str]]]:
+    """A request that the auto list hands to the machine Aragon, which answers with its text as the engine wrote it."""
     sent: list[dict[str, str]] = []
 
     def on_host(host: Any, file_path: str, fields: dict[str, str], timeout_s: float) -> dict[str, Any]:
@@ -130,9 +131,20 @@ def test_the_answer_of_another_machine_goes_through_this_list_once(client: Any, 
     server._config["auto_chain"] = [{"host": "Aragon", "device": "cuda", "engine": "whisper", "model": "tiny", "enabled": True}]
     monkeypatch.setattr(server, "transcribe_on_host", on_host)
     monkeypatch.setattr(server, "host_health", lambda host, timeout_s: {"gpu_loaded": True, "gpu_engine": "whisper", "gpu_model": "tiny"})
-    answer = client.post("/transcribe", data={"file": (io.BytesIO(b"audio"), "a.wav"), "device": "auto"})
-    assert answer.json["text"] == "Dann commit"
-    assert sent[0]["replace"] == "0"  # the other machine's own list stays out of it
+    answer = client.post("/transcribe", data={"file": (io.BytesIO(b"audio"), "a.wav"), "device": "auto", **form})
+    return answer, sent
+
+
+def test_the_answer_of_another_machine_is_passed_on_as_it_came(client: Any, suite: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    answer, sent = ask_through_host(client, monkeypatch)
+    assert answer.json["text"] == "Dann komm mit"  # that machine applies its own list; this one does not touch it
+    assert sent[0]["replace"] == "1"
+
+
+def test_the_wish_for_no_replacement_goes_to_the_other_machine(client: Any, suite: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    answer, sent = ask_through_host(client, monkeypatch, replace="0")
+    assert answer.json["text"] == "Dann komm mit"
+    assert sent[0]["replace"] == "0"
 
 
 # ---- the prompt ---------------------------------------------------------------------------

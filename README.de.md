@@ -257,9 +257,12 @@ wird so geschrieben, wie er dasteht. Eine Regel mit keinem oder beiden von `vari
 leeres Muster oder ein Muster, das kein regulärer Ausdruck ist, wird abgelehnt (`400`), ebenso eine gespeicherte Liste, die so
 etwas enthält.
 
-Die Liste geht über `text` und `text_speakers` jeder Antwort, unmittelbar bevor sie zurückgegeben wird: auch über das, was ein
-anderer Rechner aus `hosts` transkribiert hat (die Suite gibt ihm die Aufnahme mit `replace=0`, die Liste wird also einmal
-angewendet, von der Suite, die zuerst gefragt wurde). Eine Anfrage mit `replace=0` erhält den Text, wie die Engine ihn schrieb.
+Die Liste geht über `text` und `text_speakers` jeder Antwort, die der Rechner selbst transkribiert hat, unmittelbar bevor sie
+zurückgegeben wird. Was ein anderer Rechner aus `hosts` transkribiert hat, kommt so zurück, wie es ist, und wird unverändert
+weitergegeben: Dieser Rechner hat seine eigene Liste angewendet, jeder Rechner ist also gleich eingerichtet (derselbe Code, dieselbe
+Liste), in welche Richtung eine Aufnahme auch läuft. Das `replace` der Anfrage geht mit der Aufnahme mit, eine Anfrage mit `replace=0`
+erhält den Text also auf jedem Rechner, wie die Engine ihn schrieb. (Ein Rechner ohne diese Funktion ignoriert es und liefert den
+Rohtext.)
 `POST /replace` probiert eine Liste an einem Text, ohne sie zu speichern. Die Einstellung `replacements_in_prompt` hängt die
 Wörter, die die Regeln schreiben, auch an den Anfangstext von Whisper an, damit die Engine sie öfter selbst richtig trifft (wirkt
 nicht bei Parakeet).

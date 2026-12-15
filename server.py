@@ -1536,8 +1536,8 @@ def _remote_fields(candidate: dict, job: Job) -> dict[str, str]:
         fields |= {"diarize": "1", "num_speakers": str(job.num_speakers)}
     if job.speech_span:
         fields["speech_span"] = "1"
-    # The list is applied once, by the suite that was asked first, over what the other machine returns.
-    return fields | {"replace": "0"}
+    # The wish goes along: the machine that transcribes applies its list, and what comes back is passed on as it is.
+    return fields | {"replace": "1" if job.replace else "0"}
 
 
 def _run_on_host(candidate: dict, job: Job) -> dict:
@@ -1835,7 +1835,8 @@ def transcribe():
                       short voice commands, only worth it for interviews)
         num_speakers: Optional hint if the speaker count is known
         replace:      "0" to get the text as the engine wrote it, without the replacement list of the
-                      settings (default: "1"). Over the whole answer: `text` and `text_speakers`.
+                      settings (default: "1"). Over `text` and `text_speakers` of what this machine transcribed itself;
+                      the wish also goes to another machine that takes the recording.
         speech_span:  "1" to get `speech_start` and `speech_end` in the answer: seconds from the start
                       of the recording to the first word's beginning and the last word's end
                       (both null when no word was recognised)
@@ -1928,7 +1929,8 @@ def _answer(plan: list[dict], job: Job):
         if (ticket := job.take_diarization()) is not None:
             _add_speakers(result, ticket)
     result.pop("segments", None)
-    if job.replace:
+    # Only a text this machine transcribed: another machine's answer is passed on as it came (it applied its own list).
+    if job.replace and not done_by["host"]:
         for key in ("text", "text_speakers"):
             if key in result:
                 result[key] = replace.apply(_config["replacements"], result[key])
