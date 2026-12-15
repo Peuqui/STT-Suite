@@ -88,6 +88,7 @@ If the container loses the GPU it reached at its start (for example after Window
 | GET | `/health` | Readiness: `machine` (this machine's name, the hostname; also in `/status`), `status`, `model_loaded`, loaded models per device (`gpu_loaded` is true only once the GPU worker is ready to transcribe, not while it still loads; `cpu_engine`/`cpu_model` and `gpu_engine`/`gpu_model` name the model in memory, else the configured one, the model as `large-v3` or `parakeet-fp32`), `gpu_busy`, `gpu_ttl_remaining_seconds` (null: no GPU worker or it never expires; a job in flight holds the whole idle time; the same in `/status`) |
 | GET | `/status` | Detailed status and the full runtime configuration. `gpu_workers`: the GPU workers a dictation can run on, `[{"host", "engine", "model", "busy", "ttl_remaining_seconds"}]`: this machine's first (`host` = `machine`), then each machine of `hosts` that an enabled `cuda` entry of `auto_chain` uses and whose `GET /health` shows a loaded GPU worker (a machine that does not answer is missing). `gpu_loaded` and the other fields stay this machine's own |
 | GET/POST | `/config` | Read or change the runtime configuration (JSON) |
+| POST | `/replacements/sync` | Fetch the replacement list of the machines of `hosts` now and take over the newer one; answers `{"replacements_version"}`. A suite whose list was just changed asks the others with it. Needs the token |
 | POST | `/replace` | A text through a replacement list without changing anything: JSON `{"text", "replacements"}` (the draft to try; left out: the saved list) answers `{"text"}`; `400` for a bad list. See [Replacements](#replacements) |
 | GET | `/hosts` | The machines of `hosts` and whether their suite answers, asked in parallel (limit `host_probe_timeout_ms`): `{"hosts": [{"name", "url", "reachable", "error", "health"}]}`, `health` is the other side's `GET /health`, `error` the reason when it does not answer |
 | GET | `/hosts/<name>/engines`, `/hosts/<name>/burn-in` | The other suite's `GET /engines` and `GET /burn-in` for the machine `<name>` (from `hosts`), passed through; the wait is `host_probe_timeout_ms`. Unknown name: `404` `unknown_host`; machine not reachable: `502` `host_unreachable` with the reason |
@@ -263,8 +264,9 @@ The setting `replacements_in_prompt` also appends the words the rules write to W
 them right by itself more often (no effect on Parakeet).
 The list keeps itself alike on the machines of `hosts`: every change through `/config` counts `replacements_version` up, and every
 `replacements_sync_interval_s` seconds (first value from `STT_REPLACEMENTS_SYNC_INTERVAL_S`, default 60, at least 5) the suite asks
-those machines for their list and takes over the newer one (the higher version) and saves it. A machine that is off is simply asked
-again in the next round. Do not change the list on two machines at the same time: then one of the two changes is lost (the machine
+those machines for their list and takes over the newer one (the higher version) and saves it. A change also reaches the others at once:
+the suite that was changed asks each machine of `hosts` (`POST /replacements/sync`, needs the token) to fetch the list now; the round
+only catches up a machine that was off. Do not change the list on two machines at the same time: then one of the two changes is lost (the machine
 that gives way writes it to the log; at the same version the list that sorts later wins, so both end up alike). Every suite has to
 list the other one under `hosts` (with its token file), also if the auto list uses none of its entries.
 On the web page: tab Configuration, section "Replacements": a row per rule (words or regular expression, moved up and down),

@@ -89,6 +89,7 @@ Verliert der Container die GPU, die er beim Start erreichte (etwa nachdem Window
 | GET | `/health` | Bereitschaft: `machine` (der Name dieses Rechners, der Hostname; auch in `/status`), `status`, `model_loaded`, geladene Modelle je Gerät (`gpu_loaded` ist erst wahr, wenn der GPU-Worker bereit zum Transkribieren ist, nicht solange er noch lädt; `cpu_engine`/`cpu_model` und `gpu_engine`/`gpu_model` nennen das Modell im Speicher, sonst das eingestellte, das Modell als `large-v3` oder `parakeet-fp32`), `gpu_busy`, `gpu_ttl_remaining_seconds` (null: kein GPU-Worker oder er läuft nie ab; ein laufender Auftrag hält die ganze Leerlaufzeit; ebenso in `/status`) |
 | GET | `/status` | Ausführlicher Status und die vollständige Laufzeit-Konfiguration. `gpu_workers`: die GPU-Worker, auf denen ein Diktat laufen kann, `[{"host", "engine", "model", "busy", "ttl_remaining_seconds"}]`: zuerst der dieses Rechners (`host` = `machine`), dann je Rechner aus `hosts`, den ein eingeschalteter `cuda`-Eintrag von `auto_chain` benutzt und dessen `GET /health` einen geladenen GPU-Worker zeigt (ein Rechner, der nicht antwortet, fehlt). `gpu_loaded` und die übrigen Felder bleiben die dieses Rechners |
 | GET/POST | `/config` | Laufzeit-Konfiguration lesen oder ändern (JSON) |
+| POST | `/replacements/sync` | Holt die Ersetzungsliste der Rechner aus `hosts` jetzt und übernimmt die neuere; antwortet `{"replacements_version"}`. Eine Suite, deren Liste eben geändert wurde, bittet damit die anderen. Braucht das Token |
 | POST | `/replace` | Ein Text durch eine Ersetzungsliste, ohne etwas zu ändern: JSON `{"text", "replacements"}` (der zu probierende Entwurf; ohne ihn: die gespeicherte Liste) antwortet `{"text"}`; `400` bei einer ungültigen Liste. Siehe [Ersetzungen](#ersetzungen) |
 | GET | `/hosts` | Die Rechner aus `hosts` und ob ihre Suite antwortet, parallel gefragt (Grenze `host_probe_timeout_ms`): `{"hosts": [{"name", "url", "reachable", "error", "health"}]}`, `health` ist das `GET /health` der Gegenseite, `error` der Grund, wenn sie nicht antwortet |
 | GET | `/hosts/<name>/engines`, `/hosts/<name>/burn-in` | Das `GET /engines` bzw. `GET /burn-in` der Suite des Rechners `<name>` (aus `hosts`), durchgereicht; die Wartezeit ist `host_probe_timeout_ms`. Unbekannter Name: `404` `unknown_host`; Rechner nicht erreichbar: `502` `host_unreachable` mit Grund |
@@ -269,8 +270,9 @@ Wörter, die die Regeln schreiben, auch an den Anfangstext von Whisper an, damit
 nicht bei Parakeet).
 Die Liste hält sich auf den Rechnern aus `hosts` selbst gleich: jede Änderung über `/config` zählt `replacements_version` hoch, und
 alle `replacements_sync_interval_s` Sekunden (erster Wert aus `STT_REPLACEMENTS_SYNC_INTERVAL_S`, Standard 60, mindestens 5) fragt die
-Suite diese Rechner nach ihrer Liste, übernimmt die neuere (die höhere Version) und speichert sie. Ein Rechner, der aus ist, wird in
-der nächsten Runde einfach wieder gefragt. Die Liste nicht auf zwei Rechnern gleichzeitig ändern: dann geht eine der beiden
+Suite diese Rechner nach ihrer Liste, übernimmt die neuere (die höhere Version) und speichert sie. Eine Änderung kommt auch sofort
+an: die geänderte Suite bittet jeden Rechner aus `hosts` (`POST /replacements/sync`, braucht das Token), die Liste jetzt zu holen;
+die Runde holt nur einen Rechner nach, der aus war. Die Liste nicht auf zwei Rechnern gleichzeitig ändern: dann geht eine der beiden
 Änderungen verloren (der Rechner, der weicht, schreibt es ins Log; bei gleicher Version gewinnt die Liste, die später sortiert,
 damit beide am Ende gleich sind). Jede Suite muss die andere unter `hosts` führen (mit ihrer Token-Datei), auch wenn die
 Automatik-Liste keinen ihrer Einträge nutzt.

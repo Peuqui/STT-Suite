@@ -1320,7 +1320,7 @@ _TOKEN_FILE = os.environ.get("STT_TOKEN_FILE", "")
 _access = access_for(LISTEN_HOST, read_token(Path(_TOKEN_FILE)) if _TOKEN_FILE else None)
 # The commands that change something: they need the token also on this machine.
 # By route, so that a name in the path (<name>) does not make a command of its own.
-_CHANGING = {("POST", "/config"), ("POST", "/burn-in"), ("POST", "/hosts/<name>/burn-in")}
+_CHANGING = {("POST", "/config"), ("POST", "/burn-in"), ("POST", "/hosts/<name>/burn-in"), ("POST", "/replacements/sync")}
 
 
 def _open_to_all(path: str) -> bool:
@@ -2269,6 +2269,8 @@ def config_endpoint():
     _config.update(received)
     if changed:
         _save_config()
+    if "replacements" in changed:
+        threading.Thread(target=_ask_hosts_to_sync, daemon=True, name="replacements-push").start()
     if "gpu_ttl_minutes" in changed:
         _rearm_gpu_ttl()
     # The CPU model stays resident: a changed engine, model or precision loads now, so the
@@ -2307,27 +2309,50 @@ def _adopt_newer_replacements(host: Host) -> None:
           + (": both machines had changed it, the change made here is gone" if separate_change else ""), flush=True)
 
 
-def _sync_replacements_once(problems: dict[str, str]) -> None:
+# What went wrong with which machine in the last round, so that a trouble is logged once and not every round.
+_sync_problems: dict[str, str] = {}
+
+
+def _sync_replacements_once() -> None:
     """One round over the machines of `hosts`. A machine that is off is the normal case and stays quiet; any other
     trouble is logged once per kind, so a wrong token does not fill the log every round."""
     for entry in list(_config["hosts"]):
         name = entry["name"]
         try:
             _adopt_newer_replacements(Host(**entry))
-            problems.pop(name, None)
+            _sync_problems.pop(name, None)
         except HostUnreachable:
-            problems.pop(name, None)
+            _sync_problems.pop(name, None)
         except (RemoteUnavailable, OSError) as trouble:  # OSError: the list could not be saved
-            if problems.get(name) != str(trouble):
-                problems[name] = str(trouble)
+            if _sync_problems.get(name) != str(trouble):
+                _sync_problems[name] = str(trouble)
                 print(f"[STT] Replacement list not synchronised with {name}: {trouble}", flush=True)
 
 
 def _sync_replacements_forever() -> None:
-    problems: dict[str, str] = {}
+    """The catch-up for a machine that was off when the list changed; a change reaches the others at once
+    (_ask_hosts_to_sync)."""
     while True:
-        _sync_replacements_once(problems)
+        _sync_replacements_once()
         time.sleep(_config["replacements_sync_interval_s"])
+
+
+def _ask_hosts_to_sync() -> None:
+    """After a change of the list: the other machines fetch it now instead of in their next round."""
+    for entry in list(_config["hosts"]):
+        try:
+            request_json(Host(**entry), "POST", "/replacements/sync", _config["host_probe_timeout_ms"] / 1000, {})
+        except HostUnreachable:
+            pass  # off: it catches up when it is back
+        except RemoteUnavailable as trouble:
+            print(f"[STT] {entry['name']} was not asked to fetch the replacement list: {trouble}", flush=True)
+
+
+@app.route("/replacements/sync", methods=["POST"])
+def sync_replacements_now():
+    """Fetch the list of the other machines now (what a machine that just changed its list asks of the others)."""
+    _sync_replacements_once()
+    return jsonify({"replacements_version": _config["replacements_version"]})
 
 
 @app.route("/replace", methods=["POST"])

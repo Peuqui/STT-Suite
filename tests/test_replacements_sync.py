@@ -1,6 +1,7 @@
 """The replacement list is kept alike on the machines of `hosts`: a counter says which one is newer, and the other takes
 it over. The other machine is a stand-in for `remote.request_json`."""
 import copy
+import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -20,6 +21,7 @@ HOST = {"name": "Aragon", "url": "http://aragon:5080", "token_file": "/stt-token
 def suite(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "_config", copy.deepcopy(server._config))
     server._config |= {"hosts": [copy.deepcopy(HOST)], "replacements": copy.deepcopy(OWN), "replacements_version": 3}
+    monkeypatch.setattr(server, "_sync_problems", {})
 
 
 @pytest.fixture
@@ -48,9 +50,8 @@ def theirs(version: int, rules: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def sync() -> dict[str, str]:
-    problems: dict[str, str] = {}
-    server._sync_replacements_once(problems)
-    return problems
+    server._sync_replacements_once()
+    return dict(server._sync_problems)
 
 
 # ---- which list is the newer one ----------------------------------------------------------
@@ -137,11 +138,10 @@ def test_a_machine_that_is_off_is_quiet(suite: None, monkeypatch: pytest.MonkeyP
 
 def test_a_refusal_is_logged_once_per_kind(suite: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     peer_answers(monkeypatch, error=remote.RemoteUnavailable("Aragon answered 403", status=403))
-    problems: dict[str, str] = {}
-    server._sync_replacements_once(problems)
-    server._sync_replacements_once(problems)
+    server._sync_replacements_once()
+    server._sync_replacements_once()
     assert capsys.readouterr().out.count("not synchronised with Aragon: Aragon answered 403") == 1
-    assert problems == {"Aragon": "Aragon answered 403"}
+    assert server._sync_problems == {"Aragon": "Aragon answered 403"}
 
 
 @pytest.mark.parametrize("answer, reason", [
@@ -162,3 +162,47 @@ def test_without_other_machines_nothing_is_asked(suite: None, monkeypatch: pytes
     asked = peer_answers(monkeypatch, theirs(9, OTHER))
     sync()
     assert asked == []
+
+
+# ---- the push after a change --------------------------------------------------------------
+
+
+def test_a_change_asks_the_other_machines_to_fetch_it_at_once(client: Any, suite: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = threading.Event()
+    monkeypatch.setattr(server, "_ask_hosts_to_sync", asked.set)
+    client.post("/config", json={"replacements": OTHER}, headers=TOKEN)
+    assert asked.wait(timeout=5)
+
+
+def test_another_setting_asks_nobody(client: Any, suite: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = threading.Event()
+    monkeypatch.setattr(server, "_ask_hosts_to_sync", asked.set)
+    client.post("/config", json={"beam_size": 7}, headers=TOKEN)
+    assert not asked.wait(timeout=0.3)
+
+
+def test_asking_goes_to_every_host_and_a_machine_that_is_off_is_quiet(suite: None, monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    server._config["hosts"].append({**HOST, "name": "Third"})
+    asked = peer_answers(monkeypatch, error=remote.HostUnreachable("off"))
+    server._ask_hosts_to_sync()
+    assert asked == ["POST Aragon/replacements/sync", "POST Third/replacements/sync"]
+    assert capsys.readouterr().out == ""
+
+
+def test_a_machine_that_refuses_is_named_in_the_log(suite: None, monkeypatch: pytest.MonkeyPatch,
+                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    peer_answers(monkeypatch, error=remote.RemoteUnavailable("Aragon answered 404", status=404))
+    server._ask_hosts_to_sync()
+    assert "Aragon was not asked to fetch the replacement list: Aragon answered 404" in capsys.readouterr().out
+
+
+def test_being_asked_fetches_the_newer_list_now(client: Any, suite: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    peer_answers(monkeypatch, theirs(4, OTHER))
+    answer = client.post("/replacements/sync", json={}, headers=TOKEN)
+    assert answer.status_code == 200 and answer.json == {"replacements_version": 4}
+    assert server._config["replacements"] == OTHER
+
+
+def test_being_asked_needs_the_token(client: Any, suite: None) -> None:
+    assert client.post("/replacements/sync", json={}).status_code == 401
