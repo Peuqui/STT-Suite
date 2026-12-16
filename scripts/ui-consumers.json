@@ -93,6 +93,21 @@
       }
     },
     {
+      "name": "Mundwerk-Android",
+      "repo": "Mundwerk",
+      "speech": "STT-Suite",
+      "badge": {
+        "kind": "html",
+        "css": "android/app/src/main/assets/dictation-badge.css",
+        "page": "android/app/src/main/assets/bubble.html",
+        "uses": "android/app/src/main/java/de/peuqui/mundwerk/Bubble.kt (the floating button, in a WebView) and the app icon below",
+        "raster_stamp": "android/app/src/main/res/badge-source.sha256",
+        "raster": [
+          {"file": "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_badge.png", "state": "ready", "size": 192}
+        ]
+      }
+    },
+    {
       "name": "AI-ATC",
       "repo": "AI-ATC",
       "speech": "its own Whisper (backend/stt/whisper.py), not the STT-Suite; the GPU mark only where it knows its Whisper is on the GPU",
