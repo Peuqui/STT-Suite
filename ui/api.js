@@ -42,6 +42,8 @@ export async function json(path, { method = 'GET', body } = {}) {
 const base = (host) => (host == null ? '..' : `../hosts/${encodeURIComponent(host)}`)
 
 export const service = {
+  // Open without a token, unlike /status: the page header shows the version before a token is entered.
+  health: () => json('../health'),
   status: () => json('../status'),
   // `host`: the name of another machine, whose suite answers through this one; null = this machine.
   engines: (host) => json(`${base(host)}/engines`),

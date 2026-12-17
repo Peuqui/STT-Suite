@@ -59,6 +59,7 @@ ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/u
 
 # Copy server
 COPY server.py workers.py auth.py gpu_orc_client.py remote.py replace.py gunicorn.conf.py /app/
+COPY VERSION /app/VERSION
 COPY vram_mib.json /app/vram_mib.json
 COPY burn_in_speech.wav /app/burn_in_speech.wav
 COPY ui /app/ui

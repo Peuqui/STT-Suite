@@ -1,4 +1,4 @@
-import { ApiError, token } from './api.js'
+import { ApiError, service, token } from './api.js'
 import { catalogView } from './catalog.js'
 import { configView } from './config.js'
 import { h } from './dom.js'
@@ -83,4 +83,5 @@ tokenField.addEventListener('change', () => {
 })
 onLanguageChange(translateStatic)
 translateStatic()
+service.health().then(({ version }) => { document.getElementById('version').textContent = `v${version}` }, fail)
 select(location.hash.slice(1) in views ? location.hash.slice(1) : 'catalog')

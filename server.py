@@ -17,7 +17,7 @@ loaded in the background for the next one.
 
 Endpoints:
     GET  /          — Web-UI (status, model management, settings)
-    GET  /health    — Health check (model status, device info; `machine` names this machine)
+    GET  /health    — Health check (model status, device info; `machine` names this machine, `version` the suite's version, also in /status)
     POST /transcribe — Transcribe audio file (multipart/form-data); the answer names the `host` that did
                        (always a name: this machine's own, `machine` in /health, or the other's)
     GET  /status    — Detailed status (model info, memory usage)
@@ -91,6 +91,9 @@ app = Flask(__name__)
 # What this machine is called, in /health, /status and the `host` of every answer: the container shares the
 # machine's network, so this is the machine's name, and the other suites and programs read the same one.
 MACHINE = socket.gethostname()
+
+# The one version number of the suite: the file VERSION (the Dockerfile copies it into the image next to this file).
+VERSION = (Path(__file__).parent / "VERSION").read_text(encoding="utf-8").strip()
 
 
 def _error(status: int, code: str, detail: str) -> tuple:
@@ -1395,6 +1398,7 @@ def health():
 
     return jsonify({
         "machine": MACHINE,
+        "version": VERSION,
         "status": status,
         "model_loaded": model_loaded,
         "cpu_loaded": loaded["cpu"] is not None,
@@ -2000,6 +2004,7 @@ def status():
     result = {
         **_config,
         "machine": MACHINE,
+        "version": VERSION,
         # What is in memory now (a configured model can differ: it loads on the next request).
         "cpu_loaded": loaded["cpu"] is not None,
         "cpu_loaded_engine": loaded["cpu"]["engine"] if loaded["cpu"] else None,
@@ -2412,6 +2417,6 @@ threading.Thread(target=_sync_replacements_forever, daemon=True, name="replaceme
 
 _gpu_seen_at_start = _reaches_gpu()
 print(f"[STT] GPU {'reached' if _gpu_seen_at_start else 'not reached'} by nvidia-smi at the start", flush=True)
-print(f'[STT] Server starting — cpu={_config["cpu_engine"]} {_config["cpu_model"]}/{_config["cpu_quality"]}, '
+print(f'[STT] Server starting — version={VERSION}, cpu={_config["cpu_engine"]} {_config["cpu_model"]}/{_config["cpu_quality"]}, '
       f'gpu={_config["gpu_engine"]} {_config["gpu_model"]}/{_config["gpu_quality"]}, '
       f'eager_load={EAGER_LOAD}, gpu_ttl={_config["gpu_ttl_minutes"]}min', flush=True)
